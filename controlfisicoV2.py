@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import serial
 import serial.tools.list_ports
+import functools
 import queue
 import threading
 import time
@@ -16,6 +17,7 @@ import sys
 import pymysql
 import bcrypt
 from respaldo_local import RespaldoLocal
+from esquema_bd import migrar_esquema
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
@@ -125,6 +127,17 @@ BOMBAS_DOSIFICACION = {2: ("NaOH (pH)", "ph_dosificacion", "bomba_ph"),
                        3: ("IPTG", "iptg_dosificacion", "bomba_iptg"),
                        4: ("Cosecha", "cosecha_dosificacion", "bomba_cosecha"),
                        7: ("OD", "od_bomba", "bomba_od")}
+
+
+def _con_candado_bd(func):
+    """Decorador: todo acceso a la conexión de BD compartida (self.db_conn) pasa por self.db_lock.
+    Sin esto, el hilo serial, los hilos de BD y la ventana de calibración usaban la MISMA conexión a la
+    vez y PyMySQL fallaba con 'Packet sequence number wrong' / 'read of closed file'."""
+    @functools.wraps(func)
+    def envuelto(self, *args, **kwargs):
+        with self.db_lock:
+            return func(self, *args, **kwargs)
+    return envuelto
 
 
 class ModalBase(ctk.CTkToplevel):
@@ -1020,7 +1033,7 @@ class DashboardApp(ctk.CTk):
         # _en_hilo_bd más abajo): sin este lock, dos operaciones de BD
         # podrían pisarse la conexión al mismo tiempo (p. ej. el chequeo de
         # emergencia cada 3s y el guardado de lecturas cada 5s).
-        self.db_lock = threading.Lock()
+        self.db_lock = threading.RLock()   # reentrante: _en_hilo_bd lo toma y las funciones de BD también
 
         # Ids de los after() periódicos, para poder cancelarlos limpiamente
         # al cerrar el Dashboard (ver on_closing).
@@ -1202,6 +1215,7 @@ class DashboardApp(ctk.CTk):
 
         # Iniciar chequeo BD y actualización GUI
         self._drenar_cola_gui()
+        self._en_hilo_bd(self._asegurar_esquema_bd)   # agrega columnas que falten (bases antiguas)
         self.chequear_emergencia_periodico()
         self.actualizar_gui_periodica()
         self._vigilar_bombas()
@@ -1849,6 +1863,19 @@ class DashboardApp(ctk.CTk):
             pass
         self._after_ids['cola_gui'] = self.after(100, self._drenar_cola_gui)
 
+    def _asegurar_esquema_bd(self):
+        """Corre en un hilo de BD al abrir el dashboard: si la base viene de una versión anterior,
+        agrega las columnas que falten (rele7, flujo_*, etc.) para que el guardado no falle."""
+        conn = self.get_db_conn()
+        if not conn:
+            return
+        try:
+            for mensaje in migrar_esquema(conn):
+                print(f"[BD] Migración automática: {mensaje}")
+        except Exception as e:
+            print(f"[BD] No se pudo verificar el esquema: {e}")
+
+    @_con_candado_bd
     def guardar_en_bd(self, temp, ph, od600):
         """Inserta una lectura en datos_bioreactor. NO debe tocar widgets de
         Tkinter: se ejecuta en un hilo aparte (ver _en_hilo_bd). Devuelve un
@@ -2502,6 +2529,7 @@ class DashboardApp(ctk.CTk):
         self.btn_reanudar.configure(state="disabled")
         mostrar_info(self, "Sistema", f"Sistema reanudado completamente - etapa restaurada a {self.etapa}")
 
+    @_con_candado_bd
     def actualizar_emergencia_bd(self, estado):
         conn = self.get_db_conn()
         if conn:
@@ -2515,6 +2543,7 @@ class DashboardApp(ctk.CTk):
                 print(f"Error actualizando emergencia en BD: {e}")
                 self.db_conn = None
 
+    @_con_candado_bd
     def registrar_evento_bd(self, mensaje):
         """Escribe en la tabla 'eventos' -- la misma que usa monitoreoV2.py
         (obtener_eventos) para el historial del SCADA web -- de modo que
@@ -2554,6 +2583,7 @@ class DashboardApp(ctk.CTk):
         if self.is_running:
             self._after_ids['emergencia'] = self.after(3000, self.chequear_emergencia_periodico)
 
+    @_con_candado_bd
     def _consultar_estado_control(self):
         """Corre en un hilo aparte (ver _en_hilo_bd). No debe tocar widgets
         ni cambiar self.emergencia directamente -- solo lee y devuelve."""
@@ -2586,6 +2616,7 @@ class DashboardApp(ctk.CTk):
             self.reanudar()
             self._en_hilo_bd(self._resetear_comando_reanudar)
 
+    @_con_candado_bd
     def _resetear_comando_reanudar(self):
         """Corre en un hilo aparte: limpia la bandera comando_reanudar en
         BD tras procesar una reanudación remota."""
@@ -2639,6 +2670,7 @@ class DashboardApp(ctk.CTk):
             return
         self.solicitar_flujo()
 
+    @_con_candado_bd
     def obtener_ultima_calibracion_bd(self, sensor):
         """Devuelve {'slope':..., 'intercept':...} con la calibración más
         reciente guardada para ese sensor, o None si nunca se ha calibrado."""
@@ -2658,6 +2690,7 @@ class DashboardApp(ctk.CTk):
             self.db_conn = None
             return None
 
+    @_con_candado_bd
     def guardar_calibracion_bd(self, sensor, slope, intercept, notas=""):
         conn = self.get_db_conn()
         if not conn:

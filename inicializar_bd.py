@@ -12,6 +12,8 @@ import sys
 
 import bcrypt
 import pymysql
+
+from esquema_bd import migrar_esquema
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
@@ -64,13 +66,9 @@ def main():
             for s in sentencias(f.read()):
                 cur.execute(s)
         conn.commit()
-        # Migración para bases creadas con la versión anterior (6 relés): agrega rele7 si falta.
-        for tabla in ("datos_bioreactor", "sistema_control"):
-            cur.execute(f"SHOW COLUMNS FROM {tabla} LIKE 'rele7'")
-            if not cur.fetchone():
-                cur.execute(f"ALTER TABLE {tabla} ADD COLUMN rele7 TINYINT(1) NOT NULL DEFAULT 0")
-                print(f"Migración: columna rele7 agregada a {tabla}.")
-        conn.commit()
+        # Migración para bases creadas con versiones anteriores: agrega las columnas que falten.
+        for mensaje in migrar_esquema(conn):
+            print("Migración:", mensaje)
         cur.execute("SHOW TABLES")
         print("Tablas listas:", ", ".join(r[0] for r in cur.fetchall()))
         usuario = args.usuario
