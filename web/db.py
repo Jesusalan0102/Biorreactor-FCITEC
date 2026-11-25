@@ -141,12 +141,15 @@ def obtener_estado_actual(limit: int = 20) -> dict:
                 cur.execute(_sql.replace("__RELE7__", "0 AS rele7"), (limit,))
             rows = cur.fetchall()[::-1]  # cronológico ascendente
 
-            cur.execute("SELECT emergencia FROM sistema_control WHERE id = 1")
+            cur.execute("SELECT emergencia, comando_reanudar FROM sistema_control WHERE id = 1")
             em_row = cur.fetchone()
             emergencia = bool(em_row["emergencia"]) if em_row else False
+            # True mientras la orden de reanudar espera a que la PC de control la ejecute
+            reanudar_pendiente = bool(em_row["comando_reanudar"]) if em_row else False
 
         if not rows:
-            return {"ok": True, "status": "SIN_DATOS", "rows": [], "emergencia": emergencia}
+            return {"ok": True, "status": "SIN_DATOS", "rows": [], "emergencia": emergencia,
+                    "reanudar_pendiente": reanudar_pendiente}
 
         ultimo = rows[-1]
         fh = ultimo["fecha_hora"]
@@ -170,7 +173,8 @@ def obtener_estado_actual(limit: int = 20) -> dict:
             if r.get("fecha_hora") is not None:
                 r["fecha_hora"] = r["fecha_hora"].isoformat()
 
-        return {"ok": True, "status": status, "rows": rows, "emergencia": emergencia}
+        return {"ok": True, "status": status, "rows": rows, "emergencia": emergencia,
+                "reanudar_pendiente": reanudar_pendiente}
     except Exception as e:
         print(f"[DB] Error obteniendo estado: {e}")
         return {"ok": False, "status": "ERROR_BD", "rows": [], "emergencia": False}
@@ -246,13 +250,16 @@ def activar_paro() -> bool:
 
 
 def reanudar_sistema() -> bool:
+    """Solo deja la ORDEN de reanudar. 'emergencia' NO se borra aquí: la borra la PC de control
+    cuando de verdad reanuda. Antes se ponía emergencia=0 al instante, el panel web mostraba
+    'ONLINE' aunque la PC no hubiera hecho nada, y si la orden no se ejecutaba nadie se enteraba."""
     conn = conectar()
     if not conn:
         return False
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE sistema_control SET emergencia = 0, comando_reanudar = 1 WHERE id = 1"
+                "UPDATE sistema_control SET comando_reanudar = 1 WHERE id = 1"
             )
         conn.commit()
         return True

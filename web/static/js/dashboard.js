@@ -83,7 +83,7 @@ function actualizarCharts(rows) {
 
 // ---- Estado / status dot ----
 const statusDot = document.getElementById("status-dot");
-function actualizarStatus(status) {
+function actualizarStatus(status, reanudarPendiente) {
   const textos = {
     ONLINE: "● ONLINE",
     OFFLINE: "● OFFLINE",
@@ -92,6 +92,10 @@ function actualizarStatus(status) {
     ERROR_BD: "● ERROR BD",
   };
   statusDot.textContent = textos[status] || `● ${status}`;
+  // La orden de reanudar ya se envió, pero la PC de control aún no la ejecuta (hasta ~3 s).
+  if (status === "EMERGENCIA" && reanudarPendiente) {
+    statusDot.textContent = "● EMERGENCIA · REANUDANDO…";
+  }
   statusDot.className = "status " + status.toLowerCase();
 }
 
@@ -115,7 +119,7 @@ function conectarWS() {
   ws.onmessage = (event) => {
     const data = JSON.parse(event.data);
     const estado = data.estado;
-    actualizarStatus(estado.status);
+    actualizarStatus(estado.status, estado.reanudar_pendiente);
     actualizarEventos(data.eventos || []);
 
     if (estado.rows && estado.rows.length > 0) {

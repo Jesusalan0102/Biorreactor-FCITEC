@@ -18,6 +18,7 @@ import pymysql
 import bcrypt
 from respaldo_local import RespaldoLocal
 from esquema_bd import migrar_esquema
+from control_limites import LimiteOnOff, ControlCalefactor
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
@@ -108,11 +109,19 @@ ESQUEMA_PARAMETROS = [
     ("Dosificación", "OD · bomba de muestreo (relé 7)", "Duración de cada muestreo", "s", "od_bomba.duracion_s", 1, 600, False),
     ("Dosificación", "OD · bomba de muestreo (relé 7)", "Caudal de la bomba", "mL/s", "od_bomba.flujo_bomba_ml_s", 0.01, 200, False),
     ("Control", "Temperatura", "Mínimo (enciende el calefactor)", "°C", "rango_control.temperatura.min", 0, 60, False),
-    ("Control", "Temperatura", "Máximo (paro de emergencia)", "°C", "rango_control.temperatura.max", 0, 80, False),
+    ("Control", "Temperatura", "Máximo (alarma: apaga solo el calefactor)", "°C", "rango_control.temperatura.max", 0, 80, False),
     ("Control", "Temperatura", "Histéresis", "°C", "histeresis.temperatura", 0.05, 10, False),
+    ("Control", "Temperatura", "Rearme de la alarma (se libera a máximo − este valor)", "°C", "alarma_cfg.temperatura_hist", 0.05, 10, False),
+    ("Control", "Calefactor", "Modo (0 = ON/OFF con histéresis, 1 = PID digital)", "0/1", "pid_temp.activo", 0, 1, True),
+    ("Control", "Calefactor", "PID: temperatura objetivo", "°C", "pid_temp.setpoint", 0, 60, False),
+    ("Control", "Calefactor", "PID: Kp", "1/°C", "pid_temp.kp", 0, 100, False),
+    ("Control", "Calefactor", "PID: Ki", "1/(°C·s)", "pid_temp.ki", 0, 10, False),
+    ("Control", "Calefactor", "PID: Kd", "s/°C", "pid_temp.kd", 0, 1000, False),
+    ("Control", "Calefactor", "PID: ventana de la salida (ciclo del relé)", "s", "pid_temp.ventana_s", 4, 300, False),
     ("Control", "pH", "Mínimo (dosifica NaOH si baja de aquí)", "pH", "rango_control.ph.min", 0, 14, False),
-    ("Control", "pH", "Máximo (alarma)", "pH", "rango_control.ph.max", 0, 14, False),
+    ("Control", "pH", "Máximo (alarma: bloquea la bomba de NaOH)", "pH", "rango_control.ph.max", 0, 14, False),
     ("Control", "pH", "Histéresis", "pH", "histeresis.ph", 0.01, 3, False),
+    ("Control", "pH", "Rearme de la alarma (se libera a máximo − este valor)", "pH", "alarma_cfg.ph_hist", 0.01, 3, False),
     ("Control", "OD600", "Umbral de inducción", "OD600", "rango_control.od600_induccion", 0.01, 20, False),
     ("Control", "OD600", "Umbral de cosecha", "OD600", "rango_control.od600_cosecha", 0.01, 20, False),
     ("Control", "OD600", "Lecturas consecutivas requeridas", "lecturas", "LECTURAS_CONSECUTIVAS_OD", 1, 100, True),
@@ -1020,9 +1029,9 @@ class DashboardApp(ctk.CTk):
         # reanudar() reseteaba siempre a READY y se perdía el progreso de
         # un cultivo que ya estaba en GROWING/INDUCED/HARVEST.
         self.etapa_antes_emergencia = None
-        # Bandera "un solo aviso por evento" para la alarma de pH alto (ver
-        # controlar_actuadores_con_datos), mismo patrón que alertas_flujo.
-        self.alarma_ph_alto_activa = False
+        # Instante (time.time()) del último paro/reanudación ejecutado en esta PC. Sirve para
+        # ignorar una lectura vieja de la BD que llegue justo después (ver _procesar_estado_control).
+        self._ts_cambio_emergencia = 0.0
 
         # Conexión persistente a BD: se abre una sola vez y se reutiliza con
         # ping(reconnect=True) en vez de abrir/cerrar una conexión nueva en
@@ -1096,6 +1105,22 @@ class DashboardApp(ctk.CTk):
             'od600_cosecha': 2.0
         }
         self.histeresis = {'temperatura': 0.5, 'ph': 0.2}
+
+        # --- Control de límites (ver control_limites.py) ---
+        # Superar un máximo YA NO dispara el paro de emergencia (que apagaba todo): activa una
+        # alarma ON/OFF con histéresis que solo inhibe el actuador asociado (calefactor / bomba de
+        # NaOH). El rearme ocurre a (máximo − 'rearme'). El resto del equipo sigue funcionando.
+        self.alarma_cfg = {'temperatura_hist': 0.5, 'ph_hist': 0.2}
+        # Calefactor: modo 0 = ON/OFF con histéresis (comportamiento de siempre, por defecto);
+        # modo 1 = PID digital con salida proporcional en el tiempo. Ganancias de PARTIDA: hay que
+        # sintonizarlas con el equipo real (primero con agua) antes de usarlas en un cultivo.
+        # 'ventana_s' = ciclo del relé: con relé MECÁNICO conviene una ventana larga (menos desgaste);
+        # con SSR puede ser corta. 60 s ≈ 1 400 ciclos/día a potencia media.
+        self.pid_temp = {'activo': 0, 'setpoint': 36.75, 'kp': 0.5, 'ki': 0.002, 'kd': 0.0,
+                         'ventana_s': 60.0}
+        self.limite_temp = LimiteOnOff()
+        self.limite_ph = LimiteOnOff()
+        self.ctrl_calefactor = ControlCalefactor(self.pid_temp)
 
         # Paper (Marinescu & Popescu 2018): para decisiones irreversibles (inducir con IPTG,
         # cosechar) deben cumplirse N lecturas CONSECUTIVAS por encima del umbral; así un pico
@@ -1242,6 +1267,11 @@ class DashboardApp(ctk.CTk):
 
         self.lbl_emergencia = LedIndicador(leds, "EMERGENCIA", color_on=COLOR_LED_ALERTA)
         self.lbl_emergencia.pack(side="left", padx=10)
+
+        # Se enciende mientras un límite (temperatura/pH) está excedido: el equipo NO se apaga,
+        # solo se inhibe el actuador asociado (ver controlar_actuadores_con_datos).
+        self.lbl_alarma = LedIndicador(leds, "ALARMA", color_on=COLOR_AMARILLO_PELIGRO)
+        self.lbl_alarma.pack(side="left", padx=10)
 
         # Se enciende (rojo) cuando hay al menos una alerta activa de
         # "bomba sin flujo" (ver WARNING:BOMBA_SIN_FLUJO en hilo_lectura).
@@ -2000,59 +2030,23 @@ class DashboardApp(ctk.CTk):
             self.lbl_conexion_bd.configure(text="●  BD: error al guardar", text_color=COLOR_LED_ALERTA)
 
     def controlar_actuadores_con_datos(self, temp, ph, od600):
-        # --- Corte de seguridad por sobre-temperatura ---
-        # Antes, rango_control['temperatura']['max'] estaba definido pero
-        # jamás se leía en ningún lado: el control normal solo apaga la
-        # calefacción con la histéresis alrededor de 'min', así que un
-        # relé de calefacción pegado en ON (o un sensor desconectado que
-        # ya no refleja la temperatura real) no tenía ninguna capa
-        # adicional de protección. Esto dispara un paro de emergencia
-        # automático si la temperatura supera el máximo configurado, sin
-        # depender de que un humano esté mirando la pantalla.
-        temp_max = self.rango_control['temperatura']['max']
-        if temp > temp_max and not self.emergencia:
-            print(f"[ALARMA] Temperatura {temp:.1f}°C supera el máximo de seguridad ({temp_max}°C) → paro automático")
-            # Primero la acción física (apagar relés por serial, es local y
-            # rápida) y solo después el registro en BD (en hilo aparte, para
-            # que una BD lenta nunca retrase el corte de seguridad).
-            self.paro_emergencia()
-            self._en_hilo_bd(
-                self.registrar_evento_bd,
-                f"ALARMA: sobre-temperatura ({temp:.1f}°C > {temp_max}°C) - paro de emergencia automático"
-            )
-            mostrar_aviso(
-                self, "Sobre-temperatura",
-                f"Temperatura de {temp:.1f}°C superó el máximo de seguridad ({temp_max}°C).\n\n"
-                "Se activó el paro de emergencia automáticamente. Revisa el relé de "
-                "calefacción y el sensor antes de reanudar."
-            )
-            return
-
-        # --- Alarma por pH fuera de rango alto ---
-        # El control solo dosifica base (NaOH) cuando el pH baja del
-        # mínimo; no existe bomba de ácido, así que un pH por encima del
-        # máximo configurado no se puede corregir automáticamente. Antes
-        # esto pasaba completamente inadvertido (rango_control['ph']['max']
-        # tampoco se usaba). Aquí al menos se registra una alarma (una sola
-        # vez por evento, no en cada ciclo) para que quede visible en el
-        # historial de eventos que también ve el SCADA web.
-        ph_max = self.rango_control['ph']['max']
-        if ph > ph_max:
-            if not self.alarma_ph_alto_activa:
-                self.alarma_ph_alto_activa = True
-                mensaje = f"ALARMA: pH alto ({ph:.2f} > {ph_max}) - no hay dosificación de ácido automática"
-                print(f"[ALARMA] {mensaje}")
-                self._en_hilo_bd(self.registrar_evento_bd, mensaje)
-        else:
-            self.alarma_ph_alto_activa = False
+        # --- Límites de temperatura / pH: control digital ON/OFF con histéresis ---
+        # Antes, superar el máximo de temperatura disparaba un PARO DE EMERGENCIA que apagaba
+        # TODO el equipo (agitación, aireación, bombas) y obligaba a reanudar a mano, y como la
+        # temperatura seguía alta el paro se volvía a disparar al reanudar. Ahora el límite
+        # excedido solo inhibe el actuador asociado (calefactor / bomba de NaOH) hasta que el valor
+        # vuelve a (máximo − rearme); el resto del equipo sigue funcionando. Se evalúa también en
+        # emergencia para que el LED y el historial reflejen la realidad.
+        self._evaluar_limites(temp, ph)
 
         if self.emergencia or self.pausado:
             return
 
-        if temp < self.rango_control['temperatura']['min']:
-            self.rele_estados[1] = True
-        elif temp > self.rango_control['temperatura']['min'] + self.histeresis['temperatura']:
-            self.rele_estados[1] = False
+        # Calefactor: ON/OFF con histéresis (modo 0, como siempre) o PID digital (modo 1). Si la
+        # alarma de temperatura está activa, el calefactor queda apagado en ambos modos.
+        self.rele_estados[1] = self.ctrl_calefactor.decidir(
+            temp, self.rango_control['temperatura']['min'], self.histeresis['temperatura'],
+            self.rele_estados[1], time.time())
 
         self._gestionar_ph_dosificacion(ph)
 
@@ -2085,13 +2079,73 @@ class DashboardApp(ctk.CTk):
         self.rele_estados[4] = self.bomba_cosecha
         self.rele_estados[7] = self.bomba_od
 
-        self.lbl_etapa.configure(text=f"ETAPA: {self.etapa}")
+        self.lbl_etapa.configure(text=f"ETAPA: {self.etapa}{self._sufijo_alarmas()}")
         self.lbl_reles.configure(
             text=f"Relés: {self.rele_estados} | Bombas: pH={self.bomba_ph}, IPTG={self.bomba_iptg}, "
                  f"Cosecha={self.bomba_cosecha}, OD={self.bomba_od} | NaOH total: {self._ph_estado['total_naoh_ml']:.2f} mL"
                  f" | IPTG total: {self._iptg_estado['total_ml']:.2f} mL"
         )
 
+        self._enviar_estado_reles()
+
+    def _evaluar_limites(self, temp, ph):
+        """Actualiza los latches ON/OFF de temperatura y pH, registra UN solo evento por alarma
+        (activación y liberación) y aplica la acción sobre el actuador asociado. No abre ventanas
+        emergentes: nada aquí puede bloquear el ciclo de control ni la cola de la BD."""
+        rc = self.rango_control
+        t_max = rc['temperatura']['max']
+        ev = self.limite_temp.evaluar(temp, t_max, self.alarma_cfg['temperatura_hist'],
+                                      minimo=rc['temperatura']['min'])
+        if ev == "ACTIVADA":
+            self._alarma_evento(f"ALARMA: temperatura alta ({temp:.1f} °C > {t_max} °C) - calefactor "
+                                "apagado; el resto del equipo sigue funcionando")
+        elif ev == "LIBERADA":
+            self._alarma_evento(f"Alarma de temperatura liberada ({temp:.1f} °C) - calefactor habilitado de nuevo")
+        self.ctrl_calefactor.set_inhibido(self.limite_temp.activa)
+
+        p_max = rc['ph']['max']
+        ev = self.limite_ph.evaluar(ph, p_max, self.alarma_cfg['ph_hist'], minimo=rc['ph']['min'])
+        if ev == "ACTIVADA":
+            self._alarma_evento(f"ALARMA: pH alto ({ph:.2f} > {p_max}) - bomba de NaOH bloqueada "
+                                "(no hay dosificación de ácido automática)")
+        elif ev == "LIBERADA":
+            self._alarma_evento(f"Alarma de pH liberada ({ph:.2f}) - dosificación de NaOH habilitada de nuevo")
+        if self.limite_ph.activa and not self.emergencia:
+            self._abortar_pulso_ph_por_alarma()
+
+        self.lbl_alarma.set_estado(self.limite_temp.activa or self.limite_ph.activa)
+
+    def _alarma_evento(self, mensaje):
+        print(f"[ALARMA] {mensaje}")
+        self._en_hilo_bd(self.registrar_evento_bd, mensaje)
+
+    def _sufijo_alarmas(self):
+        activas = []
+        if self.limite_temp.activa:
+            activas.append("TEMP ALTA")
+        if self.limite_ph.activa:
+            activas.append("pH ALTO")
+        return ("  ⚠ " + " · ".join(activas)) if activas else ""
+
+    def _abortar_pulso_ph_por_alarma(self):
+        """Con pH alto, un pulso de NaOH en curso se corta en el acto (ON/OFF). El volumen ya
+        dosificado se suma al total; la medición del sensor de flujo de ese pulso se descarta para
+        no dar un falso 'fuera de tolerancia'."""
+        estado = self._ph_estado
+        if not estado['bombeando']:
+            return
+        ahora = time.time()
+        cfg = self.ph_dosificacion
+        vol = min(estado['volumen_actual_ml'],
+                  max(0.0, (ahora - estado['inicio_bombeo']) * cfg['flujo_bomba_ml_s']))
+        self.bomba_ph = False
+        estado['bombeando'] = False
+        estado['ultimo_fin_bombeo'] = ahora
+        estado['total_naoh_ml'] += vol
+        estado['feedback_hasta'] = None
+        self._flujo_medicion.pop(2, None)
+        self.rele_estados[2] = False
+        print(f"[pH] Pulso de NaOH cortado por alarma de pH alto ({vol:.2f} mL dosificados)")
         self._enviar_estado_reles()
 
     def _contar_od_consecutivas(self, od600):
@@ -2124,6 +2178,15 @@ class DashboardApp(ctk.CTk):
                     self.rele_estados[4] = self.bomba_cosecha
                     self.rele_estados[7] = self.bomba_od
                     self._enviar_estado_reles()
+                # Calefactor en modo PID: la salida es proporcional en el tiempo (el relé se conmuta
+                # dentro de una ventana), así que su ON/OFF se aplica aquí, no solo cada 5 s. Solo con
+                # telemetría fresca: con datos viejos no se manda nada y el watchdog del Arduino
+                # (10 s sin comandos) sigue siendo el respaldo de seguridad.
+                if self.ctrl_calefactor.modo_pid and self._telemetria_fresca():
+                    nuevo_calef = self.ctrl_calefactor.estado_rele(time.time())
+                    if nuevo_calef != self.rele_estados.get(1, False):
+                        self.rele_estados[1] = nuevo_calef
+                        self._enviar_estado_reles()
         except Exception as e:
             print(f"[BOMBAS] Error en vigilancia de bombas: {e}")
         finally:
@@ -2416,8 +2479,14 @@ class DashboardApp(ctk.CTk):
             self._od_estado.update({'bombeando': False, 'inicio': None, 'proximo': None})
             mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
 
-    def paro_emergencia(self):
+    def paro_emergencia(self, silencioso=False):
+        """Apaga TODO. 'silencioso=True' (órdenes que llegan de la BD/SCADA web) no abre ventana
+        emergente: la ventana es modal (wait_window) y, abierta dentro del procesamiento de la cola
+        de la BD, congelaba esa cola -> la orden de reanudar desde la web no se ejecutaba hasta que
+        alguien pulsara 'Aceptar' en la PC. El botón local conserva su aviso de siempre."""
         print("Ejecutando paro de emergencia...")
+        self._ts_cambio_emergencia = time.time()
+        self.ctrl_calefactor.reset()
         # Solo se sobrescribe la etapa recordada si no veníamos ya de una
         # emergencia (evita que una segunda llamada a paro_emergencia
         # mientras ya estamos en "EMERGENCIA" borre el valor guardado con
@@ -2458,10 +2527,18 @@ class DashboardApp(ctk.CTk):
             print("Comandos OFF enviados al Arduino")
         self._en_hilo_bd(self.actualizar_emergencia_bd, 1)
         self.btn_reanudar.configure(state="normal")
-        mostrar_aviso(self, "EMERGENCIA", "Paro de emergencia activado - todos los relés OFF")
+        self.lbl_etapa.configure(text="ETAPA: EMERGENCIA")
+        if silencioso:
+            self._en_hilo_bd(self.registrar_evento_bd,
+                             "PARO DE EMERGENCIA ejecutado en el equipo (orden remota): todos los relés OFF")
+        else:
+            mostrar_aviso(self, "EMERGENCIA", "Paro de emergencia activado - todos los relés OFF")
 
-    def reanudar(self):
+    def reanudar(self, silencioso=False):
+        """Reanuda tras un paro. 'silencioso=True' para órdenes remotas (ver paro_emergencia)."""
         print("Ejecutando reanudación completa...")
+        self._ts_cambio_emergencia = time.time()
+        self.ctrl_calefactor.reset()
         self.emergencia = False
         # Se restaura la etapa en la que estaba el cultivo antes del paro
         # (GROWING/INDUCED/HARVEST/READY), en vez de forzar siempre READY.
@@ -2488,7 +2565,7 @@ class DashboardApp(ctk.CTk):
         # Reactivar calefacción si temperatura está baja
         if self.ultimos_datos:
             temp, ph, od600 = self.ultimos_datos
-            if temp < self.rango_control['temperatura']['min']:
+            if temp < self.rango_control['temperatura']['min'] and not self.ctrl_calefactor.inhibido:
                 self.rele_estados[1] = True
                 print("Reactivando calefacción por temperatura baja")
 
@@ -2527,7 +2604,11 @@ class DashboardApp(ctk.CTk):
         self.lbl_etapa.configure(text=f"ETAPA: {self.etapa}")
         self._en_hilo_bd(self.actualizar_emergencia_bd, 0)
         self.btn_reanudar.configure(state="disabled")
-        mostrar_info(self, "Sistema", f"Sistema reanudado completamente - etapa restaurada a {self.etapa}")
+        if silencioso:
+            self._en_hilo_bd(self.registrar_evento_bd,
+                             f"SISTEMA REANUDADO en el equipo (orden remota) - etapa restaurada a {self.etapa}")
+        else:
+            mostrar_info(self, "Sistema", f"Sistema reanudado completamente - etapa restaurada a {self.etapa}")
 
     @_con_candado_bd
     def actualizar_emergencia_bd(self, estado):
@@ -2535,7 +2616,9 @@ class DashboardApp(ctk.CTk):
         if conn:
             try:
                 cursor = conn.cursor()
-                sql = "UPDATE sistema_control SET emergencia = %s WHERE id = 1"
+                # comando_reanudar se limpia en el mismo UPDATE: una orden vieja de "reanudar" que
+                # quedara en la BD reanudaría sola el siguiente paro.
+                sql = "UPDATE sistema_control SET emergencia = %s, comando_reanudar = 0 WHERE id = 1"
                 cursor.execute(sql, (estado,))
                 conn.commit()
                 print(f"BD actualizada: emergencia = {estado}")
@@ -2601,20 +2684,39 @@ class DashboardApp(ctk.CTk):
             self.db_conn = None
             return None
 
+    # Segundos tras un paro/reanudación local durante los que se ignora una lectura de BD que diga
+    # "emergencia=1": puede ser una consulta hecha ANTES de que la BD se actualizara.
+    GRACIA_CAMBIO_EMERGENCIA_S = 8
+
     def _procesar_estado_control(self, result):
-        """Callback ejecutado en el hilo principal de Tkinter (ver
-        _en_hilo_bd) con el resultado de _consultar_estado_control."""
+        """Callback ejecutado en el hilo principal de Tkinter (ver _en_hilo_bd) con el resultado
+        de _consultar_estado_control. Estado de la BD: (emergencia, comando_reanudar).
+
+        La orden de reanudar se evalúa PRIMERO y siempre se limpia:
+          · con paro activo en esta PC  -> se reanuda;
+          · sin paro activo (bandera vieja, o la app se reinició con emergencia=1 en la BD) -> no hay
+            nada que reanudar, se deja la BD en 'sin emergencia' y se borra la bandera para que no
+            reanude sola el próximo paro."""
         if not result or not self.winfo_exists():
             return
         emerg, cmd_reanudar = result
         print(f"Estado BD → emergencia: {emerg}, comando_reanudar: {cmd_reanudar}")
-        if emerg == 1 and not self.emergencia:
-            print("→ Detectado emergencia en BD → paro local")
-            self.paro_emergencia()
-        elif cmd_reanudar == 1 and self.emergencia:
-            print("→ Detectado comando reanudar → ejecutando reanudación")
-            self.reanudar()
+        if cmd_reanudar == 1:
+            if self.emergencia:
+                print("→ Detectado comando reanudar → ejecutando reanudación")
+                self.reanudar(silencioso=True)
+            else:
+                print("→ Comando reanudar sin paro activo en esta PC → se limpia")
+                if emerg == 1:
+                    self._en_hilo_bd(self.actualizar_emergencia_bd, 0)
             self._en_hilo_bd(self._resetear_comando_reanudar)
+            return
+        if emerg == 1 and not self.emergencia:
+            if time.time() - self._ts_cambio_emergencia < self.GRACIA_CAMBIO_EMERGENCIA_S:
+                print("→ Lectura de emergencia posiblemente vieja (reanudación reciente): se ignora esta vez")
+                return
+            print("→ Detectado emergencia en BD → paro local")
+            self.paro_emergencia(silencioso=True)
 
     @_con_candado_bd
     def _resetear_comando_reanudar(self):
@@ -2780,6 +2882,11 @@ class DashboardApp(ctk.CTk):
             return "El pH mínimo debe ser menor que el máximo."
         if v['rango_control.od600_induccion'] >= v['rango_control.od600_cosecha']:
             return "El umbral de inducción debe ser menor que el de cosecha."
+        # Comprobaciones de los parámetros nuevos: solo si vienen en 'valores' (el panel los manda
+        # siempre; un parametros_proceso.json anterior no los trae y no debe invalidarse por ellos).
+        if 'pid_temp.setpoint' in valores and not (
+                v['rango_control.temperatura.min'] <= v['pid_temp.setpoint'] < v['rango_control.temperatura.max']):
+            return "La temperatura objetivo del PID debe estar entre el mínimo y el máximo de temperatura."
         return None
 
     def aplicar_parametros(self, valores, bombas_con_sensor=None, registrar=True):

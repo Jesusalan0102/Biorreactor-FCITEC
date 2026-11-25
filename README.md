@@ -111,3 +111,28 @@ Ejemplo: `37.02,7.05,0.842`
   una y pasos pendientes.
 - `respaldo_local.py` — respaldo local en CSV cuando MySQL no responde.
 - `migraciones.sql` — cambios de esquema para registrar etapa y dosis.
+
+## Límites de sensores y reanudación remota
+
+**Un límite excedido ya no apaga el equipo.** Antes, superar la temperatura máxima disparaba un paro de
+emergencia que apagaba todos los relés. Ahora (`control_limites.py`) cada límite es una alarma ON/OFF con
+histéresis que solo inhibe el actuador asociado; agitación, aireación y bombas siguen funcionando:
+
+| Límite | Acción mientras está excedido | Se libera cuando |
+|---|---|---|
+| Temperatura máxima | Calefactor (relé 1) apagado | temperatura ≤ máximo − rearme |
+| pH máximo | Pulso de NaOH en curso cortado | pH ≤ máximo − rearme |
+
+El LED **ALARMA** se enciende, la etapa muestra `⚠ TEMP ALTA` / `⚠ pH ALTO` y se registra **un** evento al
+activarse y **uno** al liberarse (visible también en el SCADA web). Los rearmes se ajustan en
+*Parámetros → Control*. El paro de emergencia (botón local o SCADA web) sigue funcionando igual.
+
+**Calefactor: ON/OFF o PID digital.** *Parámetros → Control → Calefactor*, modo `0` = ON/OFF con
+histéresis (valor por defecto, comportamiento de siempre) o `1` = PID digital con salida proporcional en
+el tiempo. Las ganancias por defecto son solo un punto de partida: **sintonízalas con agua antes de un
+cultivo**. Con relé mecánico usa una ventana larga (≥ 60 s) para no desgastarlo.
+
+**Reanudar desde el SCADA web.** La orden viaja por la BD (`comando_reanudar`) y la PC la ejecuta en ≤ 3 s;
+mientras tanto el panel muestra `EMERGENCIA · REANUDANDO…` y deja de decir `EMERGENCIA` solo cuando la PC
+confirma. Las órdenes remotas ya no abren ventanas emergentes en la PC (eran modales y congelaban la cola
+que procesa las órdenes de la BD hasta que alguien pulsara «Aceptar»).
