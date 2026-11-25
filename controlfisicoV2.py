@@ -37,6 +37,66 @@ def _carpeta_base():
 
 
 BASE_DIR = _carpeta_base()
+
+
+class _LogRotativo:
+    """Sustituye stdout/stderr en el EJECUTABLE (--windowed no tiene consola, así que todo print()
+    y todo traceback se perdía). Escribe en bioreactor.log junto al .exe, con hora en cada línea,
+    y rota a bioreactor.log.1 al pasar 'max_bytes' (nunca llena el disco en una prueba larga)."""
+
+    def __init__(self, ruta, max_bytes=10 * 1024 * 1024):
+        self.ruta, self.max_bytes = ruta, max_bytes
+        self._lock = threading.Lock()
+        self._inicio_linea = True
+        self._f = None
+        self._abrir()
+
+    def _abrir(self):
+        try:
+            if os.path.exists(self.ruta) and os.path.getsize(self.ruta) >= self.max_bytes:
+                os.replace(self.ruta, self.ruta + ".1")
+        except OSError:
+            pass
+        self._f = open(self.ruta, "a", encoding="utf-8", errors="replace", buffering=1)
+        self._n = self._f.tell()
+
+    def write(self, texto):
+        if not texto:
+            return 0
+        with self._lock:
+            try:
+                salida = []
+                for parte in texto.splitlines(keepends=True):
+                    if self._inicio_linea:
+                        salida.append(datetime.now().strftime("%Y-%m-%d %H:%M:%S "))
+                    salida.append(parte)
+                    self._inicio_linea = parte.endswith("\n")
+                bloque = "".join(salida)
+                self._f.write(bloque)
+                self._n += len(bloque)
+                if self._n >= self.max_bytes:
+                    self._f.close()
+                    self._abrir()
+            except Exception:
+                pass          # el registro nunca debe tumbar la app
+        return len(texto)
+
+    def flush(self):
+        try:
+            self._f.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+
+if getattr(sys, "frozen", False):
+    try:
+        sys.stdout = sys.stderr = _LogRotativo(os.path.join(BASE_DIR, "bioreactor.log"))
+        print("=== Inicio de la aplicación ===")
+    except Exception:
+        pass
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
 
 # Configuración base de datos (Clever Cloud) - se cargan desde variables de
@@ -1008,6 +1068,8 @@ class PIDDiagram(ctk.CTkFrame):
 
 
 class DashboardApp(ctk.CTk):
+    _caffeinate = None      # proceso 'caffeinate' (macOS); False si no se pudo lanzar
+
     def __init__(self, usuario_id=None):
         super().__init__()
         self.usuario_id = usuario_id
@@ -1727,14 +1789,26 @@ class DashboardApp(ctk.CTk):
             self._reconexion_id = self.after(5000, self._reconexion_auto)
 
     def _evitar_suspension(self):
-        """Windows: impide que la laptop se suspenda mientras la app corre
-        (la pantalla sí puede apagarse). No tiene efecto en otros SO."""
+        """Impide que el equipo se suspenda mientras la app corre (la pantalla sí puede apagarse):
+        Windows con SetThreadExecutionState (se reafirma cada minuto por si otro programa lo
+        limpia) y macOS con 'caffeinate -i' atado al proceso. Sin efecto en otros SO."""
         try:
             import ctypes
             ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
             ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
         except Exception:
             pass
+        if sys.platform == "darwin" and getattr(self, "_caffeinate", None) is None:
+            try:
+                import subprocess
+                self._caffeinate = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+            except Exception:
+                self._caffeinate = False
+        if getattr(self, "is_running", True):
+            try:
+                self.after(60000, self._evitar_suspension)
+            except Exception:
+                pass
 
     def _telemetria_fresca(self):
         ts = self._ultima_telemetria_ts

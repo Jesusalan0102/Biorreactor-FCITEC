@@ -1,0 +1,31 @@
+BIOREACTOR FCITEC - APP DE ESCRITORIO (Windows)
+================================================
+
+1) COPIA ESTA CARPETA COMPLETA al equipo (no muevas Bioreactor.exe solo: necesita la carpeta _internal).
+
+2) CREA EL ARCHIVO ".env" junto a Bioreactor.exe
+   Copia ".env.example" como ".env" y rellena los datos de la base de datos y CLAVE_MAESTRA.
+   (Los datos de acceso NO van dentro del ejecutable a proposito.)
+
+3) DRIVER DEL ARDUINO
+   Si Windows no muestra el puerto COM al conectar el Arduino, instala el driver de la placa
+   (CH340 en clones, o el de Arduino). No hace falta instalar Python ni nada mas.
+
+4) SOLO UNA VEZ POR EQUIPO PARA LA PRUEBA DE 24 H
+   Clic derecho en "preparar_equipo_24h.bat" > Ejecutar como administrador.
+   (No suspende, no hiberna, USB sin ahorro de energia, sin reinicios por Windows Update.)
+
+5) ARRANCAR
+   Abre "iniciar_bioreactor.bat" (NO el .exe directo): si la app se cierra por error, la vuelve a abrir en 10 s.
+   La primera vez, SmartScreen puede avisar: "Mas informacion" > "Ejecutar de todos modos".
+
+DURANTE LA PRUEBA
+   - Equipo conectado a corriente (mejor con UPS). La app ya impide la suspension mientras corre.
+   - Registro de todo lo que hace la app:  bioreactor.log  (rota solo a 10 MB; si algo falla, mandalo).
+   - Reinicios automaticos:                reinicios.log
+   - Si cae internet o la BD, las lecturas se guardan en respaldo_bioreactor\pendientes.csv y se
+     suben solas al volver la conexion.
+   - Tras un reinicio de la app hay que iniciar sesion de nuevo; el cultivo NO se reanuda solo.
+
+IMPORTANTE (firmware V2): el Arduino apaga TODOS los reles si pasan 10 s sin comandos de la PC.
+Si la PC se apaga o la app se queda sin responder mas de 10 s, el equipo se apaga hasta que vuelva.
