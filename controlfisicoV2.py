@@ -18,10 +18,11 @@ import pymysql
 import bcrypt
 from respaldo_local import RespaldoLocal
 from esquema_bd import migrar_esquema
-from control_limites import LimiteOnOff, ControlCalefactor
+from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, ph_valido
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
+VERSION_APP = "2026-11-29 (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -42,10 +43,10 @@ BASE_DIR = _carpeta_base()
 class _LogRotativo:
     """Sustituye stdout/stderr en el EJECUTABLE (--windowed no tiene consola, así que todo print()
     y todo traceback se perdía). Escribe en bioreactor.log junto al .exe, con hora en cada línea,
-    y rota a bioreactor.log.1 al pasar 'max_bytes' (nunca llena el disco en una prueba larga)."""
+    y al pasar 'max_bytes' rota a .1 … .N (conserva toda una prueba larga sin llenar el disco)."""
 
-    def __init__(self, ruta, max_bytes=10 * 1024 * 1024):
-        self.ruta, self.max_bytes = ruta, max_bytes
+    def __init__(self, ruta, max_bytes=20 * 1024 * 1024, copias=8):
+        self.ruta, self.max_bytes, self.copias = ruta, max_bytes, copias
         self._lock = threading.Lock()
         self._inicio_linea = True
         self._f = None
@@ -54,6 +55,9 @@ class _LogRotativo:
     def _abrir(self):
         try:
             if os.path.exists(self.ruta) and os.path.getsize(self.ruta) >= self.max_bytes:
+                for i in range(self.copias - 1, 0, -1):
+                    if os.path.exists(f"{self.ruta}.{i}"):
+                        os.replace(f"{self.ruta}.{i}", f"{self.ruta}.{i + 1}")
                 os.replace(self.ruta, self.ruta + ".1")
         except OSError:
             pass
@@ -94,7 +98,7 @@ class _LogRotativo:
 if getattr(sys, "frozen", False):
     try:
         sys.stdout = sys.stderr = _LogRotativo(os.path.join(BASE_DIR, "bioreactor.log"))
-        print("=== Inicio de la aplicación ===")
+        print(f"=== Inicio de la aplicación · versión {VERSION_APP} ===")
     except Exception:
         pass
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
@@ -249,7 +253,7 @@ class ModalMensaje(ModalBase):
     COLORES = {"info": COLOR_AZUL, "exito": COLOR_VERDE, "error": COLOR_ROJO, "aviso": COLOR_AMARILLO}
     ICONOS = {"info": "ℹ", "exito": "✓", "error": "✕", "aviso": "⚠"}
 
-    def __init__(self, parent, titulo, mensaje, tipo="info"):
+    def __init__(self, parent, titulo, mensaje, tipo="info", bloquear=True):
         super().__init__(parent, "")
         color = self.COLORES.get(tipo, COLOR_AZUL)
         self.card.configure(border_color=color)
@@ -264,8 +268,9 @@ class ModalMensaje(ModalBase):
                       corner_radius=12, width=140, command=self._cerrar).pack(pady=(0, 22))
 
         self._centrar(380, 240)
-        self.grab_set()
-        self.wait_window()
+        if bloquear:
+            self.grab_set()
+            self.wait_window()
 
 
 class ModalConfirmar(ModalBase):
@@ -355,6 +360,16 @@ def mostrar_aviso(parent, titulo, mensaje):
     ModalMensaje(parent, titulo, mensaje, tipo="aviso")
 
 
+def mostrar_aviso_sin_bloqueo(parent, titulo, mensaje):
+    """Para avisos automáticos (equipo sin operador): no detiene el ciclo de control ni impide
+    pulsar PARO EMERGENCIA. Reemplaza al aviso anterior del mismo tipo para no apilar ventanas."""
+    avisos = parent.__dict__.setdefault("_avisos_abiertos", {})
+    previo = avisos.get(titulo)
+    if previo is not None and previo.winfo_exists():
+        previo.destroy()
+    avisos[titulo] = ModalMensaje(parent, titulo, mensaje, tipo="aviso", bloquear=False)
+
+
 def confirmar(parent, titulo, mensaje):
     return bool(ModalConfirmar(parent, titulo, mensaje).result)
 
@@ -423,6 +438,9 @@ def conectar_db():
             database=DB_NAME,
             port=DB_PORT,
             connect_timeout=8,
+            read_timeout=15,    # sin esto, un corte de red a media consulta la dejaba colgada
+            write_timeout=15,
+            autocommit=True,    # cada SELECT ve el estado actual (órdenes del SCADA web)
             **_ssl_kwargs()
         )
         print("¡CONEXIÓN ÉXITO con PyMySQL!")
@@ -1100,6 +1118,8 @@ class DashboardApp(ctk.CTk):
         # cada operación (evita el error 2013 "Lost connection" por exceso
         # de aperturas de socket y reduce carga en el servidor).
         self.db_conn = None
+        self._ts_fallo_bd = 0.0            # último intento de conexión fallido
+        self._tareas_bd = set()            # tareas periódicas en curso (no se apilan)
         # self.db_conn se comparte entre varios hilos en segundo plano (ver
         # _en_hilo_bd más abajo): sin este lock, dos operaciones de BD
         # podrían pisarse la conexión al mismo tiempo (p. ej. el chequeo de
@@ -1183,6 +1203,8 @@ class DashboardApp(ctk.CTk):
         self.limite_temp = LimiteOnOff()
         self.limite_ph = LimiteOnOff()
         self.ctrl_calefactor = ControlCalefactor(self.pid_temp)
+        self._falla_temp = False     # sensor de temperatura desconectado / lectura imposible
+        self._falla_ph = False       # sonda de pH desconectada / lectura imposible
 
         # Paper (Marinescu & Popescu 2018): para decisiones irreversibles (inducir con IPTG,
         # cosechar) deben cumplirse N lecturas CONSECUTIVAS por encima del umbral; así un pico
@@ -1509,7 +1531,7 @@ class DashboardApp(ctk.CTk):
             return
 
         try:
-            self.serial = serial.Serial(puerto, 9600, timeout=1)
+            self.serial = serial.Serial(puerto, 9600, timeout=1, write_timeout=2)
             time.sleep(2)
             self._puerto_reconexion = puerto
             if self._reconexion_id is not None:
@@ -1534,7 +1556,8 @@ class DashboardApp(ctk.CTk):
 
             self.lbl_arranque.set_estado(True)
 
-            threading.Thread(target=self.hilo_lectura, daemon=True).start()
+            self.lbl_falla.set_estado(False)
+            threading.Thread(target=self.hilo_lectura, args=(self.serial,), daemon=True).start()
 
             # Dar tiempo al Arduino a reiniciar (bootloader) antes de sincronizar calibración
             self.after(2500, self.sincronizar_calibracion_inicial)
@@ -1562,7 +1585,10 @@ class DashboardApp(ctk.CTk):
                     pass
                 self._reconexion_id = None
         if self.serial and self.serial.is_open:
-            self.serial.close()
+            try:
+                self.serial.close()
+            except Exception as e:
+                print(f"[SERIAL] Error al cerrar el puerto: {e}")
         self.serial = None
 
         self.btn_conectar.configure(state="normal")
@@ -1583,17 +1609,20 @@ class DashboardApp(ctk.CTk):
         if self.ventana_calibracion is not None and self.ventana_calibracion.winfo_exists():
             self.ventana_calibracion.destroy()
 
-    def hilo_lectura(self):
+    def hilo_lectura(self, puerto_serie):
+        """Lee la conexión 'puerto_serie' mientras siga siendo la vigente (self.serial)."""
         print("Hilo de lectura iniciado - esperando datos...")
-        if self.serial:
-            self.serial.reset_input_buffer()
-            self.serial.reset_output_buffer()
+        try:
+            puerto_serie.reset_input_buffer()
+            puerto_serie.reset_output_buffer()
             print("[BUFFER LIMPIO AL INICIO]")
+        except Exception as e:
+            print(f"[SERIAL] No se pudo limpiar el buffer: {e}")
 
-        while self.serial and self.serial.is_open and self.is_running:
+        while self.serial is puerto_serie and puerto_serie.is_open and self.is_running:
             try:
-                if self.serial.in_waiting > 0:
-                    linea_original = self.serial.readline().decode('ascii', errors='ignore').strip()
+                if puerto_serie.in_waiting > 0:
+                    linea_original = puerto_serie.readline().decode('ascii', errors='ignore').strip()
                     print(f"[RAW recibido] {linea_original}")
 
                     # OJO: este filtro de frases (con espacios) debe evaluarse
@@ -1747,20 +1776,40 @@ class DashboardApp(ctk.CTk):
                 # limpia de reconectar sin reiniciar toda la app. Ahora se
                 # agenda la limpieza en el hilo principal (aquí no es seguro
                 # tocar widgets de Tkinter, este es un hilo secundario).
-                if self.is_running:
-                    self.after(0, self._manejar_desconexion_inesperada)
+                self._avisar_serial_caido(puerto_serie)
                 break
             time.sleep(0.05)
 
-    def _manejar_desconexion_inesperada(self):
+    def _avisar_serial_caido(self, puerto_serie):
+        """Seguro desde cualquier hilo: deja el aviso en la cola que vacía el hilo principal.
+        NO usar self.after() desde el hilo serial: lanza 'main thread is not in main loop' y la
+        reconexión automática nunca llegaba a ejecutarse."""
+        if self.is_running:
+            self._cola_gui.put((self._manejar_desconexion_inesperada, puerto_serie))
+
+    def _escribir_serial(self, datos):
+        """Escribe al Arduino sin propagar errores: un USB desconectado no debe romper el control."""
+        puerto_serie = self.serial
+        if not (puerto_serie and puerto_serie.is_open):
+            return False
+        try:
+            puerto_serie.write(datos)
+            return True
+        except Exception as e:
+            print(f"[SERIAL] Error al escribir: {e}")
+            self._avisar_serial_caido(puerto_serie)
+            return False
+
+    def _manejar_desconexion_inesperada(self, puerto_serie=None):
         """Corre en el hilo principal (agendado desde hilo_lectura). Limpia la
         conexión SIN ventana emergente (la prueba corre sin nadie enfrente),
         deja constancia en la tabla 'eventos' (visible en el SCADA) y empieza
         a reintentar el mismo COM cada 5 s hasta que vuelva."""
         if not self.winfo_exists():
             return
-        # Si self.serial ya es None fue una desconexión manual: nada que hacer.
-        if self.serial is None:
+        # Si self.serial ya es None fue una desconexión manual: nada que hacer. Si es otro
+        # objeto, el aviso es de una conexión anterior ya reemplazada.
+        if self.serial is None or (puerto_serie is not None and puerto_serie is not self.serial):
             return
         puerto = self._puerto_reconexion or self.puerto_var.get()
         self.desconectar(manual=False)
@@ -1815,9 +1864,20 @@ class DashboardApp(ctk.CTk):
         return ts is not None and (time.time() - ts) <= self.EDAD_MAX_TELEMETRIA
 
     def actualizar_gui_periodica(self):
+        """Ciclo principal (cada 5 s). Se reprograma SIEMPRE, aunque un ciclo falle."""
         if not self.is_running:
             return
+        try:
+            self._ciclo_gui()
+        except Exception:
+            import traceback
+            print("[CICLO] Error en el ciclo de control (se reintenta en 5 s):")
+            traceback.print_exc()
+        finally:
+            if self.is_running:
+                self._after_ids['gui'] = self.after(5000, self.actualizar_gui_periodica)
 
+    def _ciclo_gui(self):
         with self.datos_lock:
             if self.ultimos_datos and self._telemetria_fresca():
                 temp, ph, od600 = self.ultimos_datos
@@ -1827,8 +1887,9 @@ class DashboardApp(ctk.CTk):
                 self.controlar_actuadores_con_datos(temp, ph, od600)
                 self.actualizar_grafica()
                 self.lbl_ultimo.configure(text=f"T={temp:.1f} °C   pH={ph:.2f}   OD600={od600:.3f}")
+                self.lbl_falla.set_estado(self._falla_temp or self._falla_ph)
 
-                self._en_hilo_bd(self.guardar_en_bd, temp, ph, od600, callback=self._actualizar_led_bd)
+                self._lanzar_guardado(temp, ph, od600)
             elif self.ultimos_datos:
                 # Dato viejo (COM caído o Arduino colgado): NO se usa para
                 # controlar ni se guarda como si fuera en vivo. El SCADA lo
@@ -1837,6 +1898,13 @@ class DashboardApp(ctk.CTk):
                 self.lbl_ultimo.configure(text=f"SIN DATOS NUEVOS hace {edad:.0f} s (último: "
                                                f"T={self.ultimos_datos[0]:.1f} pH={self.ultimos_datos[1]:.2f})")
                 self.lbl_falla.set_estado(True)
+                # Sin lecturas no se puede controlar la temperatura: calefactor APAGADO. Antes se
+                # quedaba en su último estado (el sondeo FLOW mantiene vivo el watchdog).
+                self.ctrl_calefactor.reset()
+                if self.rele_estados[1]:
+                    print("[SEGURIDAD] Sin telemetría: se apaga el calefactor")
+                    self.rele_estados[1] = False
+                self._enviar_estado_reles()
                 if not self._sin_datos_avisado and not self._serial_perdido:
                     self._sin_datos_avisado = True
                     self._en_hilo_bd(self.registrar_evento_bd,
@@ -1875,7 +1943,7 @@ class DashboardApp(ctk.CTk):
         self.lbl_flujo_info.configure(text=f"Flujo: {pulsos} pulsos ({litros * 1000:.1f} mL acum){extra}")
         while self._avisos_pendientes:
             _num, _txt = self._avisos_pendientes.pop(0)
-            mostrar_aviso(self, "Verificación de dosificación", _txt)
+            mostrar_aviso_sin_bloqueo(self, "Verificación de dosificación", _txt)
         with self.datos_lock:
             ud = self.ultimos_datos
         self.pid.actualizar_lecturas(
@@ -1888,7 +1956,7 @@ class DashboardApp(ctk.CTk):
                 f"Sin flujo detectado en bomba de {nombre_bomba} (relé {num}) "
                 "después de varios segundos encendida"
             )
-            mostrar_aviso(
+            mostrar_aviso_sin_bloqueo(
                 self, "Bomba sin flujo",
                 f"No se detectó flujo en la bomba de {nombre_bomba} (relé {num}) después de "
                 "varios segundos encendida.\n\nRevisa que la manguera no esté doblada, que el "
@@ -1902,28 +1970,30 @@ class DashboardApp(ctk.CTk):
         if self.serial and self.serial.is_open:
             self.solicitar_flujo()
 
-        if self.is_running:
-            self._after_ids['gui'] = self.after(5000, self.actualizar_gui_periodica)  # Cada 5 segundos para reducir carga
-
     def get_db_conn(self):
         """Devuelve una conexión persistente y viva a la BD, reconectando
         automáticamente si el servidor la cerró (evita el error 2013 'Lost
         connection' y el churn de abrir/cerrar un socket por cada operación)."""
-        try:
-            if self.db_conn is None:
-                self.db_conn = conectar_db()
-            else:
-                self.db_conn.ping(reconnect=True)
-        except Exception as e:
-            print(f"[BD] Conexión perdida, reconectando: {e}")
+        if self.db_conn is not None:
             try:
-                self.db_conn = conectar_db()
-            except Exception as e2:
-                print(f"[BD] No se pudo reconectar: {e2}")
+                self.db_conn.ping(reconnect=False)
+                return self.db_conn
+            except Exception as e:
+                print(f"[BD] Conexión perdida, reconectando: {e}")
                 self.db_conn = None
+        # Tras un fallo se espera 10 s: sin esto cada tarea gastaba su propio intento de 8 s.
+        if time.time() - self._ts_fallo_bd < 10:
+            return None
+        try:
+            self.db_conn = conectar_db()
+        except Exception as e:
+            print(f"[BD] No se pudo reconectar: {e}")
+            self.db_conn = None
+        if self.db_conn is None:
+            self._ts_fallo_bd = time.time()
         return self.db_conn
 
-    def _en_hilo_bd(self, func, *args, callback=None, **kwargs):
+    def _en_hilo_bd(self, func, *args, callback=None, clave=None, **kwargs):
         """Ejecuta func(*args, **kwargs) en un hilo aparte, protegido con
         self.db_lock, para que una BD lenta o caída (Clever Cloud, corte de
         red, etc.) nunca congele la GUI del control físico -- antes todas
@@ -1936,7 +2006,13 @@ class DashboardApp(ctk.CTk):
         Si se pasa 'callback', su resultado se agenda con self.after(0, ...)
         para que corra en el hilo principal -- ahí sí es seguro tocar
         widgets de Tkinter. func() en sí NO debe tocar widgets directamente
-        porque corre en un hilo secundario."""
+        porque corre en un hilo secundario. Con 'clave', no se lanza otra tarea
+        igual mientras la anterior no termine."""
+        if clave is not None:
+            if clave in self._tareas_bd:
+                return
+            self._tareas_bd.add(clave)
+
         def _tarea():
             resultado = None
             try:
@@ -1944,6 +2020,8 @@ class DashboardApp(ctk.CTk):
                     resultado = func(*args, **kwargs)
             except Exception as e:
                 print(f"[BD hilo] Error ejecutando {getattr(func, '__name__', func)}: {e}")
+            finally:
+                self._tareas_bd.discard(clave)
             if callback is not None and self.is_running:
                 # NO se llama self.after() desde este hilo: DashboardApp es una segunda raíz de Tk
                 # (creada dentro del mainloop de LoginApp) y Tkinter lanza "main thread is not in main
@@ -1979,8 +2057,18 @@ class DashboardApp(ctk.CTk):
         except Exception as e:
             print(f"[BD] No se pudo verificar el esquema: {e}")
 
+    def _lanzar_guardado(self, temp, ph, od600):
+        """Un solo guardado a la vez. Si el anterior sigue ocupado (BD lenta o caída), la lectura va
+        directo al CSV con su hora real, en vez de apilar un hilo más."""
+        fecha = datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S")
+        if "guardar" in self._tareas_bd:
+            self._respaldar_lectura(temp, ph, od600, fecha)
+            return
+        self._en_hilo_bd(self.guardar_en_bd, temp, ph, od600, fecha,
+                         callback=self._actualizar_led_bd, clave="guardar")
+
     @_con_candado_bd
-    def guardar_en_bd(self, temp, ph, od600):
+    def guardar_en_bd(self, temp, ph, od600, fecha=None):
         """Inserta una lectura en datos_bioreactor. NO debe tocar widgets de
         Tkinter: se ejecuta en un hilo aparte (ver _en_hilo_bd). Devuelve un
         string de estado ('sin_conexion' | 'ok' | 'error') que el llamador
@@ -1988,7 +2076,7 @@ class DashboardApp(ctk.CTk):
         conn = self.get_db_conn()
         if not conn:
             print("[BD] No se pudo conectar para guardar -> respaldo local")
-            self._respaldar_lectura(temp, ph, od600)
+            self._respaldar_lectura(temp, ph, od600, fecha)
             return "sin_conexion"
 
         try:
@@ -2015,7 +2103,7 @@ class DashboardApp(ctk.CTk):
             # deja que MySQL use su DEFAULT CURRENT_TIMESTAMP (normalmente
             # UTC en Clever Cloud), el dashboard web queda marcado OFFLINE
             # aunque sí lleguen datos nuevos.
-            fecha_hora_tijuana = datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S")
+            fecha_hora_tijuana = fecha or datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S")
 
             # Snapshot del estado de flujo bajo su propio lock (lo llena
             # hilo_lectura de forma asíncrona -- ver WARNING:BOMBA_SIN_FLUJO
@@ -2067,17 +2155,17 @@ class DashboardApp(ctk.CTk):
             # Se invalida la conexión para forzar una reconexión limpia en el
             # próximo ciclo, en vez de seguir usando un socket ya roto.
             self.db_conn = None
-            self._respaldar_lectura(temp, ph, od600)
+            self._respaldar_lectura(temp, ph, od600, fecha)
             return "error"
 
-    def _respaldar_lectura(self, temp, ph, od600):
+    def _respaldar_lectura(self, temp, ph, od600, fecha=None):
         """Guarda la lectura en el CSV local (se sube sola cuando la BD vuelva)."""
         try:
             with self.flujo_lock:
                 fp, fl = self.flujo_pulsos, self.flujo_litros_acum
                 fa = 1 if self.alertas_flujo else 0
             fila = {
-                "fecha_hora": datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S"),
+                "fecha_hora": fecha or datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S"),
                 "temperatura": temp, "ph": ph, "od600": od600,
                 "bomba_ph_on": int(self.bomba_ph), "bomba_iptg_on": int(self.bomba_iptg),
                 "bomba_cosecha_on": int(self.bomba_cosecha),
@@ -2111,6 +2199,7 @@ class DashboardApp(ctk.CTk):
         # excedido solo inhibe el actuador asociado (calefactor / bomba de NaOH) hasta que el valor
         # vuelve a (máximo − rearme); el resto del equipo sigue funcionando. Se evalúa también en
         # emergencia para que el LED y el historial reflejen la realidad.
+        self._revisar_sensores(temp, ph)
         self._evaluar_limites(temp, ph)
 
         if self.emergencia or self.pausado:
@@ -2122,7 +2211,11 @@ class DashboardApp(ctk.CTk):
             temp, self.rango_control['temperatura']['min'], self.histeresis['temperatura'],
             self.rele_estados[1], time.time())
 
-        self._gestionar_ph_dosificacion(ph)
+        if self._falla_temp:
+            self.rele_estados[1] = False
+
+        if not self._falla_ph:
+            self._gestionar_ph_dosificacion(ph)
 
         if self.etapa == "GROWING" and self._od_consec['induccion'] >= self.LECTURAS_CONSECUTIVAS_OD:
             self.etapa = "INDUCED"
@@ -2162,32 +2255,48 @@ class DashboardApp(ctk.CTk):
 
         self._enviar_estado_reles()
 
+    def _revisar_sensores(self, temp, ph):
+        """El firmware V2 manda 0.00 cuando un sensor está desconectado. Sin este filtro, 0 °C
+        dejaba el calefactor encendido sin límite y pH 0 dosificaba NaOH una y otra vez."""
+        falla_t = not temperatura_valida(temp)
+        if falla_t != self._falla_temp:
+            self._falla_temp = falla_t
+            self._alarma_evento(f"FALLA: sensor de temperatura (lectura {temp:.2f}) - calefactor apagado"
+                                if falla_t else f"Sensor de temperatura restablecido ({temp:.1f} °C)")
+        falla_p = not ph_valido(ph)
+        if falla_p != self._falla_ph:
+            self._falla_ph = falla_p
+            self._alarma_evento(f"FALLA: sensor de pH (lectura {ph:.2f}) - dosificación de NaOH bloqueada"
+                                if falla_p else f"Sensor de pH restablecido ({ph:.2f})")
+
     def _evaluar_limites(self, temp, ph):
         """Actualiza los latches ON/OFF de temperatura y pH, registra UN solo evento por alarma
         (activación y liberación) y aplica la acción sobre el actuador asociado. No abre ventanas
         emergentes: nada aquí puede bloquear el ciclo de control ni la cola de la BD."""
         rc = self.rango_control
         t_max = rc['temperatura']['max']
-        ev = self.limite_temp.evaluar(temp, t_max, self.alarma_cfg['temperatura_hist'],
+        # Con el sensor en falla no se evalúa (un 0.00 liberaría una alarma de sobre-temperatura).
+        ev = self.limite_temp.evaluar(None if self._falla_temp else temp, t_max, self.alarma_cfg['temperatura_hist'],
                                       minimo=rc['temperatura']['min'])
         if ev == "ACTIVADA":
             self._alarma_evento(f"ALARMA: temperatura alta ({temp:.1f} °C > {t_max} °C) - calefactor "
                                 "apagado; el resto del equipo sigue funcionando")
         elif ev == "LIBERADA":
             self._alarma_evento(f"Alarma de temperatura liberada ({temp:.1f} °C) - calefactor habilitado de nuevo")
-        self.ctrl_calefactor.set_inhibido(self.limite_temp.activa)
+        self.ctrl_calefactor.set_inhibido(self.limite_temp.activa or self._falla_temp)
 
         p_max = rc['ph']['max']
-        ev = self.limite_ph.evaluar(ph, p_max, self.alarma_cfg['ph_hist'], minimo=rc['ph']['min'])
+        ev = self.limite_ph.evaluar(None if self._falla_ph else ph, p_max, self.alarma_cfg['ph_hist'], minimo=rc['ph']['min'])
         if ev == "ACTIVADA":
             self._alarma_evento(f"ALARMA: pH alto ({ph:.2f} > {p_max}) - bomba de NaOH bloqueada "
                                 "(no hay dosificación de ácido automática)")
         elif ev == "LIBERADA":
             self._alarma_evento(f"Alarma de pH liberada ({ph:.2f}) - dosificación de NaOH habilitada de nuevo")
-        if self.limite_ph.activa and not self.emergencia:
+        if (self.limite_ph.activa or self._falla_ph) and not self.emergencia:
             self._abortar_pulso_ph_por_alarma()
 
-        self.lbl_alarma.set_estado(self.limite_temp.activa or self.limite_ph.activa)
+        self.lbl_alarma.set_estado(self.limite_temp.activa or self.limite_ph.activa
+                                   or self._falla_temp or self._falla_ph)
 
     def _alarma_evento(self, mensaje):
         print(f"[ALARMA] {mensaje}")
@@ -2199,6 +2308,10 @@ class DashboardApp(ctk.CTk):
             activas.append("TEMP ALTA")
         if self.limite_ph.activa:
             activas.append("pH ALTO")
+        if self._falla_temp:
+            activas.append("FALLA SENSOR TEMP")
+        if self._falla_ph:
+            activas.append("FALLA SENSOR pH")
         return ("  ⚠ " + " · ".join(activas)) if activas else ""
 
     def _abortar_pulso_ph_por_alarma(self):
@@ -2219,7 +2332,7 @@ class DashboardApp(ctk.CTk):
         estado['feedback_hasta'] = None
         self._flujo_medicion.pop(2, None)
         self.rele_estados[2] = False
-        print(f"[pH] Pulso de NaOH cortado por alarma de pH alto ({vol:.2f} mL dosificados)")
+        print(f"[pH] Pulso de NaOH cortado por alarma o falla de pH ({vol:.2f} mL dosificados)")
         self._enviar_estado_reles()
 
     def _contar_od_consecutivas(self, od600):
@@ -2478,7 +2591,8 @@ class DashboardApp(ctk.CTk):
             return
         for num in range(1, 8):
             estado = self.rele_estados.get(num, False)
-            self.serial.write(f"RELE:{num},{'ON' if estado else 'OFF'}\n".encode())
+            if not self._escribir_serial(f"RELE:{num},{'ON' if estado else 'OFF'}\n".encode()):
+                break
 
     def actualizar_grafica(self):
         try:
@@ -2735,7 +2849,8 @@ class DashboardApp(ctk.CTk):
         if not self.is_running:
             return
 
-        self._en_hilo_bd(self._consultar_estado_control, callback=self._procesar_estado_control)
+        self._en_hilo_bd(self._consultar_estado_control, callback=self._procesar_estado_control,
+                         clave="control")
 
         if self.is_running:
             self._after_ids['emergencia'] = self.after(3000, self.chequear_emergencia_periodico)
@@ -2812,10 +2927,7 @@ class DashboardApp(ctk.CTk):
 
     def enviar_comando(self, texto):
         """Envía una línea de texto al Arduino por serial, si hay conexión abierta."""
-        if self.serial and self.serial.is_open:
-            self.serial.write(f"{texto}\n".encode())
-            return True
-        return False
+        return self._escribir_serial(f"{texto}\n".encode())
 
     def solicitar_raw(self):
         self.enviar_comando("RAW")
@@ -2895,13 +3007,22 @@ class DashboardApp(ctk.CTk):
         ya trae (valores por defecto o su última EEPROM)."""
         if not (self.serial and self.serial.is_open):
             return
+        puerto_serie = self.serial
 
-        cal_ph = self.obtener_ultima_calibracion_bd('ph')
+        def consultar():      # hilo de BD: una BD lenta no debe detener el control
+            return {s: self.obtener_ultima_calibracion_bd(s) for s in ('ph', 'od', 'temp')}
+
+        self._en_hilo_bd(consultar, callback=lambda cal: self._enviar_calibracion(puerto_serie, cal))
+
+    def _enviar_calibracion(self, puerto_serie, cal):
+        if cal is None or self.serial is not puerto_serie:
+            return
+        cal_ph = cal['ph']
         if cal_ph:
             self.enviar_comando(f"CAL:PH:{cal_ph['slope']:.6f},{cal_ph['intercept']:.6f}")
             print("[CAL] pH sincronizado desde BD hacia Arduino")
 
-        cal_od = self.obtener_ultima_calibracion_bd('od')
+        cal_od = cal['od']
         if cal_od:
             # El modelo actual de OD600 (Beer-Lambert) SIEMPRE debe traer
             # intercept=0.0 -- si la fila más reciente en la BD trae un
@@ -2921,7 +3042,7 @@ class DashboardApp(ctk.CTk):
             self.enviar_comando(f"CAL:OD:{cal_od['slope']:.6f},{cal_od['intercept']:.6f}")
             print("[CAL] OD600 sincronizado desde BD hacia Arduino")
 
-        cal_temp = self.obtener_ultima_calibracion_bd('temp')
+        cal_temp = cal['temp']
         if cal_temp:
             self.enviar_comando(f"CAL:TEMP:{cal_temp['intercept']:.6f}")
             print("[CAL] Temperatura sincronizada desde BD hacia Arduino")

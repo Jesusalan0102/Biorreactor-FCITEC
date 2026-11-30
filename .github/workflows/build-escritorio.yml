@@ -38,15 +38,24 @@ jobs:
           mkdir entrega
           cp -r dist/Bioreactor/. entrega/
           cp isrgrootx1.pem .env.example entrega/
-          cp PRUEBA_24H.md entrega/ || true
+          cp PRUEBA_24H.md escritorio/*.bat escritorio/LEEME_ENTREGA.txt entrega/
+      - name: Verificar que la entrega esté completa (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for f in Bioreactor.exe _internal isrgrootx1.pem .env.example PRUEBA_24H.md \
+                   LEEME_ENTREGA.txt iniciar_bioreactor.bat preparar_equipo_24h.bat; do
+            test -e "entrega/$f" || { echo "FALTA $f"; exit 1; }
+          done
       - name: Armar carpeta de entrega (macOS)
         if: runner.os == 'macOS'
         run: |
           mkdir entrega
           ditto dist/Bioreactor.app entrega/Bioreactor.app
           cp isrgrootx1.pem .env.example entrega/
-          cp PRUEBA_24H.md entrega/ || true
+          cp PRUEBA_24H.md entrega/
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.nombre }}
           path: entrega
+          include-hidden-files: true      # sin esto upload-artifact omite .env.example

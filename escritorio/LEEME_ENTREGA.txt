@@ -13,15 +13,24 @@ BIOREACTOR FCITEC - APP DE ESCRITORIO (Windows)
 
 4) SOLO UNA VEZ POR EQUIPO PARA LA PRUEBA DE 24 H
    Clic derecho en "preparar_equipo_24h.bat" > Ejecutar como administrador.
-   (No suspende, no hiberna, USB sin ahorro de energia, sin reinicios por Windows Update.)
+   (No suspende ni hiberna, con corriente o bateria; tapa y boton de encendido sin efecto;
+   USB sin ahorro de energia.) Al final PAUSA Windows Update a mano en la ventana que se abre.
 
 5) ARRANCAR
    Abre "iniciar_bioreactor.bat" (NO el .exe directo): si la app se cierra por error, la vuelve a abrir en 10 s.
    La primera vez, SmartScreen puede avisar: "Mas informacion" > "Ejecutar de todos modos".
 
+6) COMPRUEBA ANTES DE EMPEZAR (con la app abierta)
+   - bioreactor.log debe decir:  versión 2026-11-29 (prueba 24 h)
+   - En CMD como administrador:  powercfg /requests
+     En SYSTEM (o EXECUTION) debe aparecer Bioreactor.exe.
+   - Desconecta el USB 30 s: debe reconectar solo y volver a encender lo que corresponda.
+   - Desconecta el sensor de temperatura: debe salir FALLA SENSOR TEMP y apagarse el calefactor.
+   - Apaga el WiFi 2 min: al volver, las lecturas suben solas.
+
 DURANTE LA PRUEBA
    - Equipo conectado a corriente (mejor con UPS). La app ya impide la suspension mientras corre.
-   - Registro de todo lo que hace la app:  bioreactor.log  (rota solo a 10 MB; si algo falla, mandalo).
+   - Registro de todo lo que hace la app:  bioreactor.log  (y .1 a .8; si algo falla, mandalos).
    - Reinicios automaticos:                reinicios.log
    - Si cae internet o la BD, las lecturas se guardan en respaldo_bioreactor\pendientes.csv y se
      suben solas al volver la conexion.
