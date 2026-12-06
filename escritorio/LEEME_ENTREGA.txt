@@ -14,14 +14,14 @@ BIOREACTOR FCITEC - APP DE ESCRITORIO (Windows)
 4) SOLO UNA VEZ POR EQUIPO PARA LA PRUEBA DE 24 H
    Clic derecho en "preparar_equipo_24h.bat" > Ejecutar como administrador.
    (No suspende ni hiberna, con corriente o bateria; tapa y boton de encendido sin efecto;
-   USB sin ahorro de energia.) Al final PAUSA Windows Update a mano en la ventana que se abre.
+   USB sin ahorro de energia; PANTALLA SIEMPRE ENCENDIDA, tambien con Win+L.) Al final PAUSA Windows Update a mano en la ventana que se abre.
 
 5) ARRANCAR
    Abre "iniciar_bioreactor.bat" (NO el .exe directo): si la app se cierra por error, la vuelve a abrir en 10 s.
    La primera vez, SmartScreen puede avisar: "Mas informacion" > "Ejecutar de todos modos".
 
 6) COMPRUEBA ANTES DE EMPEZAR (con la app abierta)
-   - bioreactor.log debe decir:  versión 2026-11-29 (prueba 24 h)
+   - bioreactor.log debe decir:  versión 2026-12-05 (prueba 24 h)
    - En CMD como administrador:  powercfg /requests
      En SYSTEM (o EXECUTION) debe aparecer Bioreactor.exe.
    - Desconecta el USB 30 s: debe reconectar solo y volver a encender lo que corresponda.

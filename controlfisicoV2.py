@@ -22,7 +22,7 @@ from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, 
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-11-29 (prueba 24 h)"
+VERSION_APP = "2026-12-05 (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -812,30 +812,28 @@ class LoginApp(ctk.CTk):
                 mostrar_error(self, "Error", "No se pudo conectar a la base de datos")
 
         if acceso_concedido:
-            print("Ocultando ventana de login...")
-            self.withdraw()
-
+            # Login y dashboard son UNA sola aplicación: el login se borra y se DESTRUYE (no se
+            # oculta), así la contraseña no queda en una ventana escondida y al cerrar el
+            # dashboard el programa termina por completo. Antes se hacía withdraw() y al cerrar
+            # el dashboard reaparecía el login con el usuario y la contraseña aún escritos.
             print("Creando Dashboard...")
-            dashboard = DashboardApp(usuario_id=self.usuario_id)
+            usuario_id = self.usuario_id
+            self.password_entry.delete(0, "end")
+            self.username_entry.delete(0, "end")
+            self.clave_entry.delete(0, "end")
+            self.update_idletasks()
+            dashboard = DashboardApp(usuario_id=usuario_id)
 
             print("Forzando foco y traer al frente el dashboard...")
             dashboard.lift()
             dashboard.focus_force()
             dashboard.update()
 
-            # IMPORTANTE: NO se debe llamar a self.quit() aquí. quit() detiene
-            # por completo el mainloop de Tkinter (el único que existe en todo
-            # el programa, ver app.mainloop() al final del archivo). Si se
-            # detiene, la ventana de login queda "zombie": se ve pero ya no
-            # procesa clicks ni el botón de cerrar, y hay que matar el proceso
-            # a mano. En su lugar, delegamos el cierre a dashboard.on_closing(),
-            # que limpia hilos/after()/serial/BD y solo destruye esta ventana
-            # (Toplevel), dejando el mainloop principal vivo.
-            dashboard.protocol("WM_DELETE_WINDOW", lambda: [
-                print("Cerrando dashboard → volviendo a login"),
-                dashboard.on_closing(),
-                self.deiconify()
-            ])
+            # NO llamar a self.quit(): detendría el mainloop. Al destruir el login, el mainloop
+            # sigue vivo mientras exista el dashboard (DashboardApp.protocol → on_closing ya
+            # está registrado en su __init__) y termina solo cuando este se cierra.
+            print("Cerrando ventana de login...")
+            self.destroy()
 
 
 class LedIndicador(ctk.CTkFrame):
@@ -1838,19 +1836,21 @@ class DashboardApp(ctk.CTk):
             self._reconexion_id = self.after(5000, self._reconexion_auto)
 
     def _evitar_suspension(self):
-        """Impide que el equipo se suspenda mientras la app corre (la pantalla sí puede apagarse):
-        Windows con SetThreadExecutionState (se reafirma cada minuto por si otro programa lo
-        limpia) y macOS con 'caffeinate -i' atado al proceso. Sin efecto en otros SO."""
+        """Impide que el equipo se suspenda Y que la pantalla se apague mientras la app corre:
+        Windows con SetThreadExecutionState (sistema + pantalla; se reafirma cada minuto por si
+        otro programa lo limpia) y macOS con 'caffeinate -d -i' atado al proceso. Sin efecto en
+        otros SO."""
         try:
             import ctypes
-            ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
-            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+            ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+            ctypes.windll.kernel32.SetThreadExecutionState(
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
         except Exception:
             pass
         if sys.platform == "darwin" and getattr(self, "_caffeinate", None) is None:
             try:
                 import subprocess
-                self._caffeinate = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+                self._caffeinate = subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())])
             except Exception:
                 self._caffeinate = False
         if getattr(self, "is_running", True):
@@ -3353,10 +3353,9 @@ class DashboardApp(ctk.CTk):
     def on_closing(self):
         """Limpieza completa al cerrar el Dashboard: cancela los after()
         periódicos, detiene la animación del P&ID, cierra el puerto serial
-        y la conexión a BD, y finalmente destruye la ventana. No llama a
-        quit() porque eso detendría el mainloop principal de Tkinter (el
-        único que existe en todo el programa) y dejaría la ventana de login
-        congelada e imposible de cerrar."""
+        y la conexión a BD, destruye la ventana y detiene el mainloop: el
+        login se destruye al iniciar sesión, así que el dashboard es la última
+        ventana y cerrarlo termina todo el programa."""
         if not self.is_running:
             # Ya se está cerrando (evita doble ejecución si el usuario
             # dispara el cierre dos veces, ej. click rápido doble en la X).
@@ -3400,6 +3399,13 @@ class DashboardApp(ctk.CTk):
 
         try:
             self.destroy()
+        except Exception:
+            pass
+        # El login ya se destruyó al iniciar sesión, así que esta era la última ventana: se
+        # detiene el mainloop para que el programa termine del todo (antes quedaba el login
+        # escondido con la contraseña escrita, y el proceso no terminaba).
+        try:
+            self.quit()
         except Exception:
             pass
 
