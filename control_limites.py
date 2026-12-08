@@ -26,6 +26,16 @@ def _es_numero(x):
     return isinstance(x, (int, float)) and math.isfinite(x)
 
 
+def temperatura_valida(t):
+    """El firmware V2 manda 0.00 con el DS18B20 desconectado; un cultivo nunca está a ≤1 °C."""
+    return _es_numero(t) and 1.0 < t < 100.0
+
+
+def ph_valido(ph):
+    """0.00 = sonda desconectada o fuera de rango en el firmware; 14 = saturación."""
+    return _es_numero(ph) and 0.5 < ph < 13.5
+
+
 class LimiteOnOff:
     """Latch ON/OFF con histéresis para un límite superior.
 

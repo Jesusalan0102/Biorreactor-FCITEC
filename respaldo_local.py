@@ -30,6 +30,7 @@ COLUMNAS = [
     "flujo_pulsos", "flujo_litros_acum", "flujo_alerta",
 ]
 LOTE = 200  # filas por commit al sincronizar
+MAX_POR_LLAMADA = 1000  # el resto sube en las siguientes llamadas (no acapara la conexión)
 
 
 class RespaldoLocal:
@@ -37,7 +38,8 @@ class RespaldoLocal:
         self.carpeta = carpeta
         os.makedirs(self.carpeta, exist_ok=True)
         self.archivo = os.path.join(self.carpeta, NOMBRE_ARCHIVO)
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # archivo (nunca se retiene durante la red)
+        self._lock_sync = threading.Lock()     # una sola sincronización a la vez
         self._crear_archivo_si_no_existe()
         self.pendientes = self._contar()
 
@@ -82,34 +84,42 @@ class RespaldoLocal:
         """Sube a la BD las filas pendientes usando la conexión que devuelve
         obtener_conn() (NO la cierra: es la conexión persistente de la app).
         Devuelve cuántas filas se sincronizaron. Las que fallen se conservan."""
-        if self.pendientes <= 0:
+        if self.pendientes <= 0 or not self._lock_sync.acquire(blocking=False):
             return 0
+        try:
+            return self._sincronizar(obtener_conn, tabla)
+        finally:
+            self._lock_sync.release()
+
+    def _sincronizar(self, obtener_conn, tabla):
         conn = obtener_conn()
         if not conn:
             return 0
         with self._lock:
-            filas = self._leer()
+            filas = self._leer()[:MAX_POR_LLAMADA]
             if not filas:
                 self.pendientes = 0
                 return 0
-            cols_sql = ", ".join(COLUMNAS)
-            marcas = ", ".join(["%s"] * len(COLUMNAS))
-            sql = f"INSERT INTO {tabla} ({cols_sql}) VALUES ({marcas})"
-            subidas = 0
+        cols_sql = ", ".join(COLUMNAS)
+        marcas = ", ".join(["%s"] * len(COLUMNAS))
+        sql = f"INSERT INTO {tabla} ({cols_sql}) VALUES ({marcas})"
+        subidas = 0
+        try:
+            cur = conn.cursor()
+            for i in range(0, len(filas), LOTE):
+                bloque = filas[i:i + LOTE]
+                cur.executemany(sql, [tuple(f.get(c, 0) for c in COLUMNAS) for f in bloque])
+                conn.commit()
+                subidas += len(bloque)
+        except Exception as e:
+            print(f"[Respaldo] Sincronización interrumpida tras {subidas} filas: {e}")
             try:
-                cur = conn.cursor()
-                for i in range(0, len(filas), LOTE):
-                    bloque = filas[i:i + LOTE]
-                    cur.executemany(sql, [tuple(f.get(c, 0) for c in COLUMNAS) for f in bloque])
-                    conn.commit()
-                    subidas += len(bloque)
-            except Exception as e:
-                print(f"[Respaldo] Sincronización interrumpida tras {subidas} filas: {e}")
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            restantes = filas[subidas:]
+                conn.rollback()
+            except Exception:
+                pass
+        with self._lock:
+            # Las lecturas nuevas se agregan al final: se quitan solo las ya subidas.
+            restantes = self._leer()[subidas:]
             self._reescribir(restantes)
             self.pendientes = len(restantes)
         if subidas:

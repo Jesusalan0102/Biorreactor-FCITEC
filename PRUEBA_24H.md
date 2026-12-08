@@ -28,6 +28,13 @@ y pausar Windows Update para evitar reinicios automáticos.
 - **Evita que Windows suspenda** la laptop mientras la app corre.
 - `3_iniciar_app.bat` reinicia la app si se cierra por error.
 
+Protecciones agregadas en la versión 2026-11-29:
+- Sensor de temperatura o pH desconectado (lectura 0.00): se apaga el calefactor / se bloquea el NaOH.
+- Sin telemetría por más de 15 s: calefactor apagado.
+- Los avisos automáticos ya no detienen el ciclo de control.
+
+Con el ejecutable usa `escritorio/preparar_equipo_24h.bat` (incluye también los ajustes con batería).
+
 ## Preparación del equipo (una vez)
 1. Conectar a la corriente; **UPS** recomendada.
 2. Aplicar los comandos de arriba.
