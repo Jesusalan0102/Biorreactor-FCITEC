@@ -12,10 +12,19 @@ if not exist ".env" (
     pause
     exit /b 1
 )
+echo Bioreactor en marcha. NO cierres esta ventana ni hagas clic dentro de ella.
+echo (Si la app se cierra sola, se vuelve a abrir en 10 s. El detalle esta en reinicios.log y bioreactor.log)
 :inicio
 echo [%date% %time%] Iniciando Bioreactor.exe>> reinicios.log
 start /wait "" "Bioreactor.exe"
-echo [%date% %time%] La app se cerro (codigo %errorlevel%). Reinicio en 10 s>> reinicios.log
+set CODIGO=%errorlevel%
+if "%CODIGO%"=="3" (
+    echo [%date% %time%] Ya habia otra copia abierta. Esta ventana se cierra.>> reinicios.log
+    echo Ya hay otra copia del Bioreactor abierta. Esta ventana se cierra.
+    timeout /t 5 /nobreak >nul
+    exit /b 0
+)
+echo [%date% %time%] La app se cerro (codigo %CODIGO%). Reinicio en 10 s>> reinicios.log
 echo [%date% %time%] La app se cerro. Reiniciando en 10 s... (cierra esta ventana para detener)
 timeout /t 10 /nobreak >nul
 goto inicio

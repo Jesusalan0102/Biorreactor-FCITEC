@@ -24,7 +24,7 @@ import reporte_cultivo
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-08 (prueba 24 h)"
+VERSION_APP = "2026-12-08b (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -4491,7 +4491,31 @@ class ParametrosWindow(ctk.CTkToplevel):
         self.after(1000, self._refrescar_diagnostico)
 
 
+def _ya_hay_otra_instancia():
+    """True si ya hay otra copia de la app abierta (Windows). Dos copias se pelearían por el puerto COM y
+    mandarían órdenes contradictorias a los relés; típico cuando el acceso directo de inicio y el .bat abren cada uno una."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        global _MUTEX_UNICA_INSTANCIA
+        _MUTEX_UNICA_INSTANCIA = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\BioreactorFCITEC_instancia_unica")
+        return ctypes.windll.kernel32.GetLastError() == 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
+    if _ya_hay_otra_instancia():
+        print("[INICIO] Ya hay otra copia del Bioreactor abierta: esta se cierra (código 3).")
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None, "El Bioreactor ya está abierto en este equipo.\n\nBusca su ventana en la barra de tareas. "
+                "No abras una segunda copia: se pelearían por el Arduino.", "Bioreactor FCITEC", 0x40)
+        except Exception:
+            pass
+        sys.exit(3)
     asegurar_tabla_calibracion()
     app = LoginApp()
     app.mainloop()
