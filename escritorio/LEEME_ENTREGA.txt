@@ -21,7 +21,7 @@ BIOREACTOR FCITEC - APP DE ESCRITORIO (Windows)
    La primera vez, SmartScreen puede avisar: "Mas informacion" > "Ejecutar de todos modos".
 
 6) COMPRUEBA ANTES DE EMPEZAR (con la app abierta)
-   - bioreactor.log debe decir:  versión 2026-12-05 (prueba 24 h)
+   - bioreactor.log debe decir:  versión 2026-12-08 (prueba 24 h)
    - En CMD como administrador:  powercfg /requests
      En SYSTEM (o EXECUTION) debe aparecer Bioreactor.exe.
    - Desconecta el USB 30 s: debe reconectar solo y volver a encender lo que corresponda.
@@ -29,6 +29,9 @@ BIOREACTOR FCITEC - APP DE ESCRITORIO (Windows)
    - Apaga el WiFi 2 min: al volver, las lecturas suben solas.
 
 DURANTE LA PRUEBA
+   - REPORTE: al terminar la cosecha (etapa DONE) la app genera sola un Excel y un PDF en la carpeta
+     "reportes" (junto a Bioreactor.exe). Tambien puedes pulsar "Generar Reporte" en cualquier momento.
+     Incluye: resumen, evaluacion de la cosecha, graficas, datos completos, eventos, parametros y calibracion.
    - Equipo conectado a corriente (mejor con UPS). La app ya impide la suspension mientras corre.
    - Registro de todo lo que hace la app:  bioreactor.log  (y .1 a .8; si algo falla, mandalos).
    - Reinicios automaticos:                reinicios.log

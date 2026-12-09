@@ -19,10 +19,12 @@ import bcrypt
 from respaldo_local import RespaldoLocal
 from esquema_bd import migrar_esquema
 from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, ph_valido
+import json
+import reporte_cultivo
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-05 (prueba 24 h)"
+VERSION_APP = "2026-12-08 (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -152,6 +154,8 @@ FUENTE_DIGITAL = "Consolas"
 
 
 PARAMS_ARCHIVO = os.path.join(BASE_DIR, "parametros_proceso.json")
+CULTIVO_ARCHIVO = os.path.join(BASE_DIR, "cultivo_actual.json")   # hitos del cultivo en curso (sobrevive a reinicios)
+CARPETA_REPORTES = os.path.join(BASE_DIR, "reportes")             # aquí quedan los reportes .xlsx y .pdf
 
 # (pestaña, grupo, etiqueta, unidad, ruta dentro de DashboardApp, mínimo, máximo, entero)
 ESQUEMA_PARAMETROS = [
@@ -159,6 +163,7 @@ ESQUEMA_PARAMETROS = [
     ("Dosificación", "NaOH · bomba de pH", "Espera entre pulsos", "s", "ph_dosificacion.espera_entre_dosis_s", 1, 3600, False),
     ("Dosificación", "NaOH · bomba de pH", "Espera de feedback tras cada pulso", "s", "ph_dosificacion.espera_feedback_s", 1, 300, False),
     ("Dosificación", "NaOH · bomba de pH", "Pulsos seguidos para duplicar el volumen", "pulsos", "ph_dosificacion.dosis_para_duplicar", 1, 100, True),
+    ("Dosificación", "NaOH · bomba de pH", "Volumen máximo por pulso (tope de la duplicación)", "mL", "ph_dosificacion.volumen_max_ml", 0.01, 50, False),
     ("Dosificación", "NaOH · bomba de pH", "Caudal de la bomba", "mL/s", "ph_dosificacion.flujo_bomba_ml_s", 0.001, 50, False),
     ("Dosificación", "IPTG · bomba de inducción", "Volumen por pulso", "mL", "iptg_dosificacion.volumen_pulso_ml", 0.01, 20, False),
     ("Dosificación", "IPTG · bomba de inducción", "Número de pulsos", "pulsos", "iptg_dosificacion.num_pulsos", 1, 20, True),
@@ -1243,6 +1248,8 @@ class DashboardApp(ctk.CTk):
             'flujo_bomba_ml_s': 0.438,      # OH_FLOW de referencia del paper (438 µL/s) -- CALIBRAR
             'espera_entre_dosis_s': 60,      # OH_ON_OFF_MILISEC del paper (1 min)
             'dosis_para_duplicar': 10,       # tras 10 dosis seguidas sin recuperar el pH, se duplica
+            'volumen_max_ml': 4.0,           # tope del pulso: sin él la duplicación no tenía límite
+                                             # (sonda derivada o depósito vacío -> cientos de mL de NaOH)
             'espera_feedback_s': 10,         # tras cada pulso: 10 s de espera y lectura de sensores
         }
         self._ph_estado = {
@@ -1254,6 +1261,7 @@ class DashboardApp(ctk.CTk):
             'total_naoh_ml': 0.0,
             'feedback_hasta': None,          # fin de la ventana de espera de 10 s
             'sensores_antes': None,          # (temp, ph, od600) al iniciar el pulso
+            'bloqueado': False,              # True: el pH no responde ni con el pulso máximo
         }
 
         self.iptg_dosificacion = {
@@ -1307,6 +1315,8 @@ class DashboardApp(ctk.CTk):
         self._ultima_telemetria_ts = None
         # --- Resistencia a fallas para pruebas de 24 h ---
         self.respaldo = RespaldoLocal(os.path.join(BASE_DIR, "respaldo_bioreactor"))          # cola CSV si la BD no responde
+        self._cultivo = self._cultivo_cargar()   # registro del cultivo (inicio, hitos de etapa) para el reporte
+        self._reporte_en_curso = False
         self._puerto_reconexion = None           # último COM usado (para reconectar solo)
         self._reconexion_id = None
         self._serial_perdido = False             # True mientras el COM está caído
@@ -1442,6 +1452,11 @@ class DashboardApp(ctk.CTk):
                                             hover_color="#00695c", width=140, corner_radius=10,
                                             command=self.abrir_parametros)
         self.btn_parametros.pack(pady=4)
+
+        self.btn_reporte = ctk.CTkButton(botonera_right, text="Generar Reporte", fg_color="#455a64",
+                                         hover_color="#37474f", width=140, corner_radius=10,
+                                         command=lambda: self.generar_reporte_cultivo(auto=False))
+        self.btn_reporte.pack(pady=4)
 
         self.lbl_reles = ctk.CTkLabel(top, text="Relés: --- | Bombas: ---", font=(FUENTE_DIGITAL, 11),
                                       text_color=COLOR_TEXTO_SUAVE)
@@ -2214,17 +2229,25 @@ class DashboardApp(ctk.CTk):
         if self._falla_temp:
             self.rele_estados[1] = False
 
+        # Durante la cosecha el nivel baja y al terminar el vaso queda vacío: el calefactor no debe
+        # encenderse (antes seguía regulando a 36.5 °C con el vaso vacío y sin agitación).
+        if self.etapa in ("HARVEST", "DONE"):
+            self.rele_estados[1] = False
+            self.ctrl_calefactor.reset()
+
         if not self._falla_ph:
             self._gestionar_ph_dosificacion(ph)
 
         if self.etapa == "GROWING" and self._od_consec['induccion'] >= self.LECTURAS_CONSECUTIVAS_OD:
             self.etapa = "INDUCED"
+            self._hito("INDUCED")
             self._iniciar_dosis_iptg()
 
         if self.etapa == "INDUCED":
             self._gestionar_iptg_dosificacion()
             if self._od_consec['cosecha'] >= self.LECTURAS_CONSECUTIVAS_OD:
                 self.etapa = "HARVEST"
+                self._hito("HARVEST")
                 self._iniciar_cosecha()
 
         if self.etapa == "HARVEST":
@@ -2296,7 +2319,7 @@ class DashboardApp(ctk.CTk):
             self._abortar_pulso_ph_por_alarma()
 
         self.lbl_alarma.set_estado(self.limite_temp.activa or self.limite_ph.activa
-                                   or self._falla_temp or self._falla_ph)
+                                   or self._falla_temp or self._falla_ph or self._ph_estado['bloqueado'])
 
     def _alarma_evento(self, mensaje):
         print(f"[ALARMA] {mensaje}")
@@ -2312,6 +2335,8 @@ class DashboardApp(ctk.CTk):
             activas.append("FALLA SENSOR TEMP")
         if self._falla_ph:
             activas.append("FALLA SENSOR pH")
+        if self._ph_estado['bloqueado']:
+            activas.append("NaOH DETENIDA (pH no responde)")
         return ("  ⚠ " + " · ".join(activas)) if activas else ""
 
     def _abortar_pulso_ph_por_alarma(self):
@@ -2400,10 +2425,19 @@ class DashboardApp(ctk.CTk):
         print(f"[pH] Pulso de NaOH completado: {estado['volumen_actual_ml']:.2f} mL "
               f"(total acumulado: {estado['total_naoh_ml']:.2f} mL)")
         if estado['dosis_consecutivas'] >= cfg['dosis_para_duplicar']:
-            estado['volumen_actual_ml'] *= 2
+            tope = max(cfg['volumen_max_ml'], cfg['volumen_base_ml'])
             estado['dosis_consecutivas'] = 0
-            print(f"[pH] pH no se recuperó tras {cfg['dosis_para_duplicar']} pulsos seguidos "
-                  f"→ se duplica el volumen del próximo pulso a {estado['volumen_actual_ml']:.2f} mL")
+            if estado['volumen_actual_ml'] >= tope:
+                # Ya se dosificó el pulso máximo varias veces y el pH sigue bajo: la sonda está
+                # derivada o el depósito de NaOH está vacío. Se detiene para no seguir inyectando.
+                estado['bloqueado'] = True
+                self._alarma_evento(
+                    f"ALARMA: el pH no responde a la dosificación ({estado['total_naoh_ml']:.1f} mL de NaOH "
+                    "en total) - dosificación detenida; revisa la sonda de pH y el depósito de NaOH")
+            else:
+                estado['volumen_actual_ml'] = min(estado['volumen_actual_ml'] * 2, tope)
+                print(f"[pH] pH no se recuperó tras {cfg['dosis_para_duplicar']} pulsos seguidos "
+                      f"→ se duplica el volumen del próximo pulso a {estado['volumen_actual_ml']:.2f} mL")
         return False
 
     def _gestionar_ph_dosificacion(self, ph):
@@ -2427,6 +2461,12 @@ class DashboardApp(ctk.CTk):
                 print("[pH] pH recuperado, reiniciando dosificación adaptativa")
             estado['dosis_consecutivas'] = 0
             estado['volumen_actual_ml'] = cfg['volumen_base_ml']
+            if estado['bloqueado']:
+                estado['bloqueado'] = False
+                self._alarma_evento(f"Dosificación de NaOH rehabilitada (pH recuperado: {ph:.2f})")
+            return
+
+        if estado['bloqueado']:
             return
 
         if ph < self.rango_control['ph']['min']:
@@ -2582,7 +2622,9 @@ class DashboardApp(ctk.CTk):
             self.bomba_cosecha = False
             self._flujo_fin(4)
             self.etapa = "DONE"
+            self._hito("DONE")
             print("[Cosecha] Cosecha completada, bomba apagada. Etapa → DONE")
+            self.generar_reporte_cultivo(auto=True)
             self._en_hilo_bd(self.registrar_evento_bd, "Cosecha completada - cultivo listo (etapa DONE)")
 
     def _enviar_estado_reles(self):
@@ -2636,6 +2678,7 @@ class DashboardApp(ctk.CTk):
     def iniciar_cultivo(self):
         if self.etapa == "READY":
             self.etapa = "GROWING"
+            self._cultivo_nuevo()
             self.lbl_etapa.configure(text="ETAPA: GROWING")
             # Reset de los trackers de dosificación por si esta ventana ya
             # corrió un cultivo anterior en la misma sesión (sin esto, un
@@ -2651,6 +2694,7 @@ class DashboardApp(ctk.CTk):
                 'total_naoh_ml': 0.0,
                 'feedback_hasta': None,
                 'sensores_antes': None,
+                'bloqueado': False,
             })
             self._iptg_estado.update({
                 'bombeando': False, 'inicio_bombeo': None,
@@ -2666,6 +2710,150 @@ class DashboardApp(ctk.CTk):
             self._flujo_verif = {n: self._verif_vacia() for n in BOMBAS_DOSIFICACION}
             self._od_estado.update({'bombeando': False, 'inicio': None, 'proximo': None})
             mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
+
+    # ------------------------------------------------------------------ Reporte del cultivo (Excel + PDF)
+    def _cultivo_cargar(self):
+        """Lee cultivo_actual.json (si existe) para poder generar el reporte aunque la app se haya reiniciado."""
+        try:
+            with open(CULTIVO_ARCHIVO, encoding="utf-8") as f:
+                datos = json.load(f)
+            if isinstance(datos, dict) and datos.get("inicio") and isinstance(datos.get("hitos"), list):
+                return datos
+        except Exception:
+            pass
+        return None
+
+    def _cultivo_guardar(self):
+        try:
+            tmp = CULTIVO_ARCHIVO + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._cultivo, f, indent=1, ensure_ascii=False, default=str)
+            os.replace(tmp, CULTIVO_ARCHIVO)
+        except Exception as e:
+            print(f"[REPORTE] No se pudo guardar {CULTIVO_ARCHIVO}: {e}")
+
+    @staticmethod
+    def _ahora_iso():
+        return datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _cultivo_nuevo(self):
+        """Empieza el registro de un cultivo nuevo (al pulsar Iniciar Cultivo)."""
+        parametros = {ruta: self._get_param(ruta) for _, _, _, _, ruta, *_ in ESQUEMA_PARAMETROS}
+        parametros['flujo_cfg.bombas_con_sensor'] = list(self.flujo_cfg['bombas_con_sensor'])
+        ahora = self._ahora_iso()
+        self._cultivo = {"inicio": ahora, "fin": None, "hitos": [[ahora, "GROWING"]], "version": VERSION_APP,
+                         "usuario": self.usuario_id, "parametros": parametros}
+        self._cultivo_guardar()
+
+    def _hito(self, etapa):
+        """Anota un cambio de etapa del cultivo en curso (no hace nada si todavía no se inició uno)."""
+        if not self._cultivo:
+            return
+        ahora = self._ahora_iso()
+        self._cultivo["hitos"].append([ahora, etapa])
+        if etapa == "DONE" and not self._cultivo.get("fin"):
+            self._cultivo["fin"] = ahora
+        self._cultivo_guardar()
+
+    def generar_reporte_cultivo(self, auto=False):
+        """Genera el reporte (Excel + PDF) del cultivo registrado. auto=True: al terminar la cosecha, sin ventanas
+        que bloqueen. Todo el trabajo pesado va en un hilo aparte con su propia conexión a la BD."""
+        if self._reporte_en_curso:
+            if not auto:
+                mostrar_aviso_sin_bloqueo(self, "Reporte", "Ya se está generando un reporte; espera el aviso de término.")
+            return
+        if not self._cultivo:
+            if not auto:
+                mostrar_info(self, "Reporte", "Todavía no hay un cultivo registrado.\n\n"
+                             "El reporte se arma con los datos desde que pulsas 'Iniciar Cultivo'.")
+            return
+        self._reporte_en_curso = True
+        instantanea = json.loads(json.dumps(self._cultivo, default=str))
+        threading.Thread(target=self._reporte_hilo, args=(instantanea, auto), daemon=True).start()
+        if not auto:
+            mostrar_aviso_sin_bloqueo(self, "Reporte", "Generando el reporte (Excel y PDF)...\n"
+                                      "Con 24 h de datos puede tardar hasta un minuto. Te aviso al terminar.")
+
+    def _reporte_hilo(self, c, auto):
+        resultado, error = None, None
+        try:
+            if auto:
+                time.sleep(20)   # deja que las últimas lecturas lleguen a la BD
+            inicio = datetime.strptime(c["inicio"], "%Y-%m-%d %H:%M:%S")
+            fin = (datetime.strptime(c["fin"], "%Y-%m-%d %H:%M:%S") if c.get("fin")
+                   else datetime.now(TZ_TIJUANA).replace(tzinfo=None))
+            lecturas, eventos, calibraciones, bd_ok = [], [], [], False
+            conn = conectar_db()          # conexión propia: no se mete en la cola de la BD de la app
+            if conn:
+                try:
+                    cur = conn.cursor(pymysql.cursors.DictCursor)
+                    cur.execute(
+                        "SELECT fecha_hora, temperatura, ph, od600, rele1, rele2, rele3, rele4, rele5, rele6, "
+                        "rele7, flujo_litros_acum FROM datos_bioreactor WHERE fecha_hora BETWEEN %s AND %s "
+                        "ORDER BY fecha_hora", (inicio, fin))
+                    while True:
+                        lote = cur.fetchmany(5000)
+                        if not lote:
+                            break
+                        lecturas.extend(lote)
+                    cur.execute("SELECT hora, descripcion FROM eventos WHERE hora BETWEEN %s AND %s ORDER BY hora",
+                                (inicio, fin))
+                    eventos = [(r["hora"], r["descripcion"]) for r in cur.fetchall()]
+                    try:
+                        cur.execute("SELECT sensor, slope, intercept, fecha_calibracion, notas FROM "
+                                    "calibracion_sensores WHERE fecha_calibracion <= %s "
+                                    "ORDER BY fecha_calibracion DESC LIMIT 30", (fin,))
+                        calibraciones = cur.fetchall()
+                    except Exception as e:
+                        print(f"[REPORTE] Sin calibraciones: {e}")
+                    bd_ok = True
+                except Exception as e:
+                    print(f"[REPORTE] Error leyendo la BD: {e}")
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            # Lecturas que todavía están en el respaldo local (la BD estuvo caída): se unen a las de la BD
+            try:
+                with self.respaldo._lock:
+                    pendientes = self.respaldo._leer()
+                ini_s, fin_s = inicio.strftime("%Y-%m-%d %H:%M:%S"), fin.strftime("%Y-%m-%d %H:%M:%S")
+                lecturas.extend(f for f in pendientes if ini_s <= str(f.get("fecha_hora", "")) <= fin_s)
+            except Exception as e:
+                print(f"[REPORTE] No se pudo leer el respaldo local: {e}")
+            if not lecturas:
+                raise RuntimeError("No hay lecturas guardadas en ese periodo (¿se conectó el Arduino y llegó a la BD?).")
+            hitos = [(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"), e) for t, e in c["hitos"]]
+            meta = {"inicio": inicio, "fin": fin, "version": c.get("version", VERSION_APP),
+                    "usuario": c.get("usuario"),
+                    "fuente": "Base de datos" if bd_ok else "Respaldo local (la BD no respondió)",
+                    "fuente_incompleta": not bd_ok}
+            resultado = reporte_cultivo.generar_reporte(CARPETA_REPORTES, meta, lecturas, eventos, calibraciones,
+                                                        c.get("parametros", {}), hitos)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            error = str(e)
+        self._cola_gui.put((self._reporte_terminado, (resultado, error, auto)))
+
+    def _reporte_terminado(self, datos):
+        resultado, error, auto = datos
+        self._reporte_en_curso = False
+        if error:
+            print(f"[REPORTE] Falló: {error}")
+            mostrar_aviso_sin_bloqueo(self, "Reporte", f"No se pudo generar el reporte:\n{error}")
+            return
+        print(f"[REPORTE] Generado: {resultado['xlsx']} y {resultado['pdf']}")
+        self._en_hilo_bd(self.registrar_evento_bd, "Reporte generado: " + os.path.basename(resultado["pdf"]))
+        mostrar_aviso_sin_bloqueo(self, "Reporte listo", "Reporte del cultivo generado en la carpeta:\n"
+                                  f"{CARPETA_REPORTES}\n\n{os.path.basename(resultado['xlsx'])}\n"
+                                  f"{os.path.basename(resultado['pdf'])}")
+        if not auto and sys.platform == "win32":
+            try:
+                os.startfile(CARPETA_REPORTES)
+            except Exception:
+                pass
 
     def paro_emergencia(self, silencioso=False):
         """Apaga TODO. 'silencioso=True' (órdenes que llegan de la BD/SCADA web) no abre ventana
@@ -2683,6 +2871,7 @@ class DashboardApp(ctk.CTk):
             self.etapa_antes_emergencia = self.etapa
         self.emergencia = True
         self.etapa = "EMERGENCIA"
+        self._hito("EMERGENCIA")
         self.lbl_emergencia.set_estado(True)
 
         # Reflejar el apagado también en el estado interno, para que
@@ -2736,6 +2925,7 @@ class DashboardApp(ctk.CTk):
         # que la etapa esté en {GROWING, INDUCED, HARVEST} -- y además se
         # perdía el progreso del cultivo (inducción/cosecha ya alcanzadas).
         self.etapa = self.etapa_antes_emergencia or "READY"
+        self._hito(self.etapa)
         self.etapa_antes_emergencia = None
         self.pausado = False
         self.lbl_emergencia.set_estado(False)
