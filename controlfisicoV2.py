@@ -24,7 +24,7 @@ import reporte_cultivo
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-08b (prueba 24 h)"
+VERSION_APP = "2026-12-08c (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -839,6 +839,10 @@ class LoginApp(ctk.CTk):
             # está registrado en su __init__) y termina solo cuando este se cierra.
             print("Cerrando ventana de login...")
             self.destroy()
+            # Al destruir la ventana de login, Tkinter se queda SIN ventana "por defecto" y cualquier
+            # fuente, variable o ventana emergente creada sin indicar su raíz falla con "Too early to
+            # use font: no default root window". El dashboard pasa a ser la ventana por defecto.
+            tk._default_root = dashboard
 
 
 class LedIndicador(ctk.CTkFrame):
@@ -1093,6 +1097,7 @@ class DashboardApp(ctk.CTk):
 
     def __init__(self, usuario_id=None):
         super().__init__()
+        tk._default_root = self      # ver LoginApp.verificar_login: sin esto fallan fuentes/avisos tras cerrar el login
         self.usuario_id = usuario_id
         self.title("Dashboard BIOREACTOR")
         self.update_idletasks()
