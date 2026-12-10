@@ -116,3 +116,41 @@ table#events-table th, table#events-table td {
   text-align: left; padding: 6px 8px; border-bottom: 1px solid #274870;
 }
 table#events-table th { color: #9fc0e8; }
+
+/* -------- Diagnóstico remoto -------- */
+.diag-meta { text-align: center; font-size: 13px; color: #9fc0e8; margin-bottom: 8px; }
+.diag-alertas { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.diag-alertas li {
+  border-radius: 8px; padding: 8px 12px; font-size: 13px; line-height: 1.35;
+  border-left: 5px solid #777; background: #12294a;
+}
+.diag-alertas li.critico { border-left-color: var(--rojo); background: #4a1d1d; }
+.diag-alertas li.aviso { border-left-color: var(--amarillo); background: #4a3d12; }
+.diag-alertas li.info { border-left-color: #3498DB; }
+.diag-alertas li.ok { border-left-color: var(--verde); }
+
+.diag-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.diag-card { background: #12294a; border-radius: 12px; padding: 10px 14px; border-top: 4px solid var(--verde); }
+.diag-card.aviso { border-top-color: var(--amarillo); }
+.diag-card.critico { border-top-color: var(--rojo); }
+.diag-card.info { border-top-color: #3498DB; }
+.diag-card h3 { margin: 0 0 6px; font-size: 12px; color: #9fc0e8; letter-spacing: .04em; }
+.diag-card .valor { font-size: 22px; font-weight: bold; }
+.diag-card .detalle { font-size: 12px; color: #cfd8e6; margin-top: 4px; line-height: 1.4; }
+
+.diag-sub { font-size: 12px; color: #9fc0e8; margin: 16px 0 6px; }
+.diag-tabla { width: 100%; border-collapse: collapse; font-size: 13px; }
+.diag-tabla th, .diag-tabla td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #274870; vertical-align: top; }
+.diag-tabla th { color: #9fc0e8; }
+.diag-tabla td.alerta-celda { color: var(--amarillo); }
+.diag-nota { font-size: 11px; color: #8aa4c8; margin: 10px 0 0; }
+
+.filtros { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.filtros button {
+  border: 1px solid #274870; background: #12294a; color: #fff; border-radius: 16px;
+  padding: 6px 12px; font-size: 12px; cursor: pointer;
+}
+.filtros button.activo { background: var(--azul); border-color: var(--azul); }
+.tabla-scroll { max-height: 360px; overflow-y: auto; }
+#eventos-filtrados tr.ev-alarmas td:nth-child(2) { color: #ff8a80; }
+#eventos-filtrados tr.ev-flujo td:nth-child(2) { color: var(--amarillo); }

@@ -36,6 +36,39 @@
     </div>
   </section>
 
+  <section class="panel diag-panel">
+    <h2>DIAGNÓSTICO REMOTO</h2>
+    <div id="diag-meta" class="diag-meta">Cargando diagnóstico…</div>
+    <ul id="diag-alertas" class="diag-alertas"></ul>
+    <div id="diag-cards" class="diag-cards"></div>
+    <h3 class="diag-sub">Calibración vigente (guardada en la base)</h3>
+    <table id="diag-calibracion" class="diag-tabla">
+      <thead><tr><th>Sensor</th><th>Pendiente</th><th>Offset</th><th>V blanco</th><th>Fecha</th><th>Notas</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="diag-nota">La etapa se infiere de los eventos y los relés. No se ven aquí: voltaje crudo del sensor
+      de OD, blanco guardado en el Arduino y parámetros de dosificación (están en la PC del laboratorio).</p>
+  </section>
+
+  <section class="panel diag-panel">
+    <h2>BITÁCORA FILTRADA</h2>
+    <div id="filtros-eventos" class="filtros">
+      <button data-cat="todos" class="activo">Todos</button>
+      <button data-cat="alarmas">Alarmas y fallas</button>
+      <button data-cat="ph">pH / NaOH</button>
+      <button data-cat="flujo">Flujo</button>
+      <button data-cat="sensores">Sensores</button>
+      <button data-cat="induccion">IPTG / Cosecha</button>
+      <button data-cat="calibracion">Calibración</button>
+    </div>
+    <div class="tabla-scroll">
+      <table id="eventos-filtrados" class="diag-tabla">
+        <thead><tr><th>Fecha y hora</th><th>Descripción</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="charts panel">
     <h2>HISTÓRICO</h2>
     <div class="charts-grid">
@@ -56,5 +89,6 @@
   <script src="/static/js/gauges.js"></script>
   <script src="/static/js/pid.js"></script>
   <script src="/static/js/dashboard.js"></script>
+  <script src="/static/js/diagnostico.js"></script>
 </body>
 </html>
