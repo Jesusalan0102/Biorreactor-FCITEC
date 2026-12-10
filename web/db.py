@@ -9,12 +9,14 @@ starlette.concurrency.run_in_threadpool para no bloquear el event loop
 (mismo patrón que ya usas en carrier-transicold).
 """
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pymysql
 import pymysql.cursors
 import bcrypt
+
+import diagnostico
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
 
@@ -300,3 +302,127 @@ def limpiar_datos_antiguos(dias_datos: int = 30, dias_eventos: int = 90) -> dict
     finally:
         conn.close()
     return resultado
+
+
+# ---------------------------------------------------------------------------
+# Diagnóstico remoto (panel DIAGNÓSTICO del SCADA). Solo LEE; no modifica nada.
+# ---------------------------------------------------------------------------
+def _sin_tz(dt):
+    return dt.replace(tzinfo=None) if dt is not None else None
+
+
+def obtener_diagnostico() -> dict:
+    """Lee de la base lo necesario y devuelve el análisis de diagnostico.construir_diagnostico().
+    Las horas de la base están en hora de Tijuana sin zona, así que 'ahora' se calcula igual
+    (no se usa NOW() de MySQL, que suele ir en UTC)."""
+    conn = conectar()
+    if not conn:
+        return {"ok": False, "error": "Sin conexión a la base de datos"}
+    try:
+        ahora = _sin_tz(ahora_tijuana())
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM datos_bioreactor ORDER BY fecha_hora DESC LIMIT 1")
+            ultima = cur.fetchone()
+
+            cur.execute(
+                "SELECT * FROM datos_bioreactor WHERE fecha_hora >= %s ORDER BY fecha_hora ASC LIMIT 800",
+                (ahora - timedelta(minutes=diagnostico.VENTANA_DATOS_MIN),),
+            )
+            filas = cur.fetchall()
+
+            cur.execute("SELECT emergencia FROM sistema_control WHERE id = 1")
+            em = cur.fetchone()
+            emergencia = bool(em["emergencia"]) if em else False
+
+            # Inicio de la corrida: un instante por minuto con el agitador encendido (7 días)
+            cur.execute(
+                "SELECT MIN(fecha_hora) AS t FROM datos_bioreactor "
+                "WHERE rele5 = 1 AND fecha_hora >= %s "
+                "GROUP BY DATE_FORMAT(fecha_hora, '%%Y-%%m-%%d %%H:%%i') ORDER BY t DESC",
+                (ahora - timedelta(days=7),),
+            )
+            minutos = [r["t"] for r in cur.fetchall() if r["t"] is not None]
+            inicio = diagnostico.inicio_de_corrida(ahora, minutos)
+            desde_corrida = inicio or (ahora - timedelta(hours=12))
+
+            cur.execute(
+                "SELECT hora, descripcion FROM eventos WHERE hora >= %s "
+                "ORDER BY hora DESC LIMIT 2500",
+                (ahora - timedelta(hours=6),),
+            )
+            eventos = cur.fetchall()
+
+            cur.execute(
+                "SELECT hora, descripcion FROM eventos WHERE hora >= %s AND "
+                "(descripcion LIKE 'Inducción iniciada%%' OR descripcion LIKE 'Cosecha iniciada%%' "
+                "OR descripcion LIKE 'Cosecha completada%%') ORDER BY hora DESC LIMIT 10",
+                (desde_corrida,),
+            )
+            eventos_etapa = cur.fetchall()
+
+            cur.execute(
+                "SELECT hora, descripcion FROM eventos WHERE hora >= %s AND "
+                "descripcion LIKE 'Feedback NaOH%%' ORDER BY hora DESC LIMIT 12",
+                (desde_corrida,),
+            )
+            eventos_naoh = cur.fetchall()
+
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM eventos WHERE hora >= %s AND descripcion LIKE 'Feedback NaOH%%'",
+                (desde_corrida,),
+            )
+            pulsos_corrida = int(cur.fetchone()["n"])
+
+            try:
+                cur.execute(
+                    "SELECT sensor, slope, intercept, fecha_calibracion, notas "
+                    "FROM calibracion_sensores ORDER BY fecha_calibracion DESC, id DESC LIMIT 60"
+                )
+                calibraciones = cur.fetchall()
+            except pymysql.MySQLError as e:
+                print(f"[DB] No se pudo leer calibracion_sensores: {e}")
+                calibraciones = []
+
+        res = diagnostico.construir_diagnostico(
+            ahora, ultima, filas, eventos, eventos_etapa, eventos_naoh,
+            pulsos_corrida, calibraciones, emergencia, inicio,
+        )
+        res["ok"] = True
+        return res
+    except Exception as e:
+        print(f"[DB] Error obteniendo diagnóstico: {e}")
+        return {"ok": False, "error": "Error al consultar la base de datos"}
+    finally:
+        conn.close()
+
+
+def obtener_eventos_filtrados(categoria: str = "todos", limite: int = 100) -> list:
+    """Eventos recientes de una categoría (ver diagnostico.CATEGORIAS), con sus etiquetas."""
+    patrones = diagnostico.CATEGORIAS.get(categoria)
+    if patrones is None:
+        patrones = []
+    limite = max(1, min(int(limite), 500))
+    conn = conectar()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            if patrones:
+                donde = " OR ".join(["descripcion LIKE %s"] * len(patrones))
+                cur.execute(
+                    f"SELECT hora, descripcion FROM eventos WHERE {donde} ORDER BY hora DESC LIMIT %s",
+                    (*patrones, limite),
+                )
+            else:
+                cur.execute("SELECT hora, descripcion FROM eventos ORDER BY hora DESC LIMIT %s", (limite,))
+            rows = cur.fetchall()
+        for r in rows:
+            r["etiquetas"] = diagnostico.etiquetas(r.get("descripcion"))
+            if hasattr(r.get("hora"), "isoformat"):
+                r["hora"] = r["hora"].isoformat()
+        return rows
+    except Exception as e:
+        print(f"[DB] Error obteniendo eventos filtrados: {e}")
+        return []
+    finally:
+        conn.close()

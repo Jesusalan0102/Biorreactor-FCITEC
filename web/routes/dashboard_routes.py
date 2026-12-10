@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Query
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
@@ -57,3 +57,20 @@ async def api_limpiar_datos(request: Request):
 
     resultado = await run_in_threadpool(db.limpiar_datos_antiguos)
     return resultado
+
+
+@router.get("/api/diagnostico")
+async def api_diagnostico(request: Request):
+    """Panel de diagnóstico remoto (solo lectura)."""
+    if not usuario_logueado(request):
+        return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
+    return await run_in_threadpool(db.obtener_diagnostico)
+
+
+@router.get("/api/eventos")
+async def api_eventos(request: Request, categoria: str = Query("todos"), limite: int = Query(100)):
+    """Bitácora filtrada por categoría (todos, alarmas, ph, flujo, sensores, induccion, calibracion)."""
+    if not usuario_logueado(request):
+        return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
+    eventos = await run_in_threadpool(db.obtener_eventos_filtrados, categoria, limite)
+    return {"ok": True, "eventos": eventos}
