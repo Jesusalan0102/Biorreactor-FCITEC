@@ -23,7 +23,7 @@ from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, 
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-10 (prueba 24 h + SCADA remoto)"
+VERSION_APP = "2026-12-11 (prueba 24 h + SCADA remoto + calibración web)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -2673,7 +2673,8 @@ class DashboardApp(ctk.CTk):
         except Exception as e:
             print(f"ERROR al actualizar gráfica: {str(e)}")
 
-    def iniciar_cultivo(self):
+    def iniciar_cultivo(self, silencioso=False):
+        """silencioso=True (orden del SCADA web): sin ventana modal en la PC del laboratorio."""
         if self.etapa == "READY":
             self.etapa = "GROWING"
             self.lbl_etapa.configure(text="ETAPA: GROWING")
@@ -2706,7 +2707,8 @@ class DashboardApp(ctk.CTk):
             self._flujo_medicion.clear()
             self._flujo_verif = {n: self._verif_vacia() for n in BOMBAS_DOSIFICACION}
             self._od_estado.update({'bombeando': False, 'inicio': None, 'proximo': None})
-            mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
+            if not silencioso:
+                mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
 
     def paro_emergencia(self, silencioso=False):
         """Apaga TODO. 'silencioso=True' (órdenes que llegan de la BD/SCADA web) no abre ventana
@@ -2893,6 +2895,12 @@ class DashboardApp(ctk.CTk):
         self._en_hilo_bd(self._consultar_estado_control, callback=self._procesar_estado_control,
                          clave="control")
         self._en_hilo_bd(self._consultar_ordenes, callback=self._procesar_ordenes, clave="ordenes")
+        try:
+            ordenes_remotas.cerrar_prueba(self, BOMBAS_DOSIFICACION)
+            if ordenes_remotas.hay_actividad(self):    # lectura de voltaje o prueba de bomba: la web ve el avance
+                self._publicar_estado_ahora()
+        except Exception as e:
+            print(f"[REMOTO] Error en el seguimiento de calibración: {e}")
 
         if self.is_running:
             self._after_ids['emergencia'] = self.after(3000, self.chequear_emergencia_periodico)
@@ -2994,7 +3002,7 @@ class DashboardApp(ctk.CTk):
         """Arma la foto del estado (hilo de la GUI) y la manda a la BD en un hilo aparte."""
         ahora = time.time()
         estado = ordenes_remotas.construir_estado(
-            self, ESQUEMA_PARAMETROS, datetime.now(TZ_TIJUANA), VERSION_APP)
+            self, ESQUEMA_PARAMETROS, datetime.now(TZ_TIJUANA), VERSION_APP, bombas=BOMBAS_DOSIFICACION)
         parametros_json = None
         lista = ordenes_remotas.lista_parametros(self, ESQUEMA_PARAMETROS)
         firma = ordenes_remotas.firma_parametros(lista)
@@ -3013,7 +3021,7 @@ class DashboardApp(ctk.CTk):
         try:
             ordenes_remotas.publicar_estado(conn, estado, parametros_json)
         except pymysql.MySQLError as e:
-            if e.args and e.args[0] == 1146:          # la tabla aún no existe: se crea y se reintenta solo
+            if e.args and e.args[0] in (1146, 1054):      # falta la tabla o la columna nueva: se crea y se reintenta solo
                 try:
                     ordenes_remotas.asegurar_tablas(conn)
                 except Exception as e2:
@@ -3056,7 +3064,7 @@ class DashboardApp(ctk.CTk):
                 continue
             self._ordenes_vistas.add(o['id'])
             try:
-                estado, respuesta, evento = ordenes_remotas.procesar_orden(self, o, ESQUEMA_PARAMETROS, ahora)
+                estado, respuesta, evento = ordenes_remotas.procesar_orden(self, o, ESQUEMA_PARAMETROS, ahora, bombas=BOMBAS_DOSIFICACION)
             except Exception as e:
                 estado, respuesta, evento = "rechazada", f"Error interno: {e}", None
             print(f"[REMOTO] Orden {o['id']} ({o.get('tipo')} {o.get('clave')}={o.get('valor')}) → {estado}: {respuesta}")

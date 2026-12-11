@@ -154,3 +154,54 @@ table#events-table th { color: #9fc0e8; }
 .tabla-scroll { max-height: 360px; overflow-y: auto; }
 #eventos-filtrados tr.ev-alarmas td:nth-child(2) { color: #ff8a80; }
 #eventos-filtrados tr.ev-flujo td:nth-child(2) { color: var(--amarillo); }
+
+/* -------- Parámetros y control remoto -------- */
+.par-naoh {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  background: #12294a; border-radius: 12px; border-left: 5px solid var(--verde);
+  padding: 10px 14px; margin-bottom: 12px; font-size: 13px;
+}
+.par-naoh.bloqueada { border-left-color: var(--rojo); background: #4a1d1d; }
+.par-naoh .btn-success[disabled] { opacity: .5; cursor: not-allowed; }
+.par-grupo { margin: 14px 0 4px; font-size: 13px; color: #9fc0e8; font-weight: bold; }
+.par-fila {
+  display: grid; grid-template-columns: minmax(180px, 3fr) 110px 70px minmax(90px, 1fr) 90px minmax(100px, 1.2fr);
+  gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid #1c3a66; font-size: 13px;
+}
+.par-fila input {
+  width: 100%; height: 32px; border-radius: 8px; border: 1px solid #274870; background: #0d1b2a;
+  color: #fff; padding: 0 8px; font-size: 13px;
+}
+.par-fila input.cambiado { border-color: var(--amarillo); }
+.par-fila .unidad, .par-fila .rango { color: #8aa4c8; font-size: 12px; }
+.par-fila button {
+  height: 32px; border: none; border-radius: 8px; background: var(--azul); color: #fff;
+  font-size: 12px; font-weight: bold; cursor: pointer;
+}
+.par-fila button[disabled] { background: #3a4a66; cursor: not-allowed; opacity: .6; }
+.par-fila .estado { font-size: 12px; }
+.par-fila .estado.pendiente { color: var(--amarillo); }
+.par-fila .estado.aplicada { color: var(--verde); }
+.par-fila .estado.rechazada, .par-fila .estado.caducada { color: #ff8a80; }
+td.ord-aplicada { color: var(--verde); }
+td.ord-pendiente { color: var(--amarillo); }
+td.ord-rechazada, td.ord-caducada { color: #ff8a80; }
+@media (max-width: 900px) {
+  .par-fila { grid-template-columns: 1fr 1fr; }
+}
+
+/* ---- Panel de calibración remota ---- */
+.cal-bloque { background: #0f2a4d; border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+.cal-bloque h3 { margin: 0 0 4px; font-size: 14px; color: #9fc0e8; }
+.cal-vigente { font-size: 12px; color: #8aa4c8; margin-bottom: 8px; }
+.cal-fila { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
+.cal-fila input { width: 84px; padding: 5px 7px; border-radius: 6px; border: 1px solid #2d4a78; background: #0b1c33; color: #fff; }
+.cal-fila button { padding: 6px 12px; border: 0; border-radius: 6px; background: var(--azul); color: #fff; cursor: pointer; }
+.cal-fila button.ok { background: #388e3c; }
+.cal-fila button.morado { background: #7b1fa2; }
+.cal-fila button[disabled] { background: #3a4a66; cursor: not-allowed; opacity: .6; }
+.cal-val { font-size: 13px; min-width: 150px; }
+.cal-msg { font-size: 13px; margin: 8px 0 0; color: var(--amarillo); }
+.cal-ultimo { font-size: 12px; margin-top: 8px; }
+.cal-ultimo.aplicada { color: var(--verde); }
+.cal-ultimo.rechazada, .cal-ultimo.caducada { color: #ff8a80; }

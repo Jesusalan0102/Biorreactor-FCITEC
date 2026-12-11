@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS estado_proceso (
   od_v0               FLOAT NULL,
   blanco_ts           DATETIME NULL,
   version_app         VARCHAR(60) NULL,
-  parametros          MEDIUMTEXT NULL
+  parametros          MEDIUMTEXT NULL,
+  calibracion         MEDIUMTEXT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Órdenes que deja el SCADA web (cambio de un parámetro, desbloqueo de NaOH). La app las lee cada ~3 s,
@@ -113,3 +114,7 @@ CREATE TABLE IF NOT EXISTS ordenes_remotas (
   procesada   DATETIME     NULL,
   INDEX idx_ordenes_estado (estado, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Si estado_proceso ya existía (versión anterior), agrega la columna nueva:
+-- ALTER TABLE estado_proceso ADD COLUMN calibracion MEDIUMTEXT NULL;
+-- (la app de escritorio también lo hace sola al arrancar)

@@ -9,6 +9,7 @@ starlette.concurrency.run_in_threadpool para no bloquear el event loop
 (mismo patrón que ya usas en carrier-transicold).
 """
 import os
+import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -383,9 +384,10 @@ def obtener_diagnostico() -> dict:
                 print(f"[DB] No se pudo leer calibracion_sensores: {e}")
                 calibraciones = []
 
+        estado_proceso = _leer_estado_proceso(conn)
         res = diagnostico.construir_diagnostico(
             ahora, ultima, filas, eventos, eventos_etapa, eventos_naoh,
-            pulsos_corrida, calibraciones, emergencia, inicio,
+            pulsos_corrida, calibraciones, emergencia, inicio, estado_proceso,
         )
         res["ok"] = True
         return res
@@ -424,5 +426,182 @@ def obtener_eventos_filtrados(categoria: str = "todos", limite: int = 100) -> li
     except Exception as e:
         print(f"[DB] Error obteniendo eventos filtrados: {e}")
         return []
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Parámetros y órdenes remotas. La web NO toca el equipo: deja una orden en la tabla
+# ordenes_remotas y la app de escritorio la valida con sus propios rangos y la aplica.
+# ---------------------------------------------------------------------------
+# Comando -> forma del valor: None = sin valor, o la cantidad de campos numéricos separados por ';'
+# y cuáles pueden ir vacíos. La app de escritorio vuelve a validar todo.
+COMANDOS_PERMITIDOS = {
+    "DESBLOQUEAR_NAOH": None,
+    "INICIAR_CULTIVO": None,
+    "CAL_BLANCO_OD": None,
+    "CAL_LEER_OD2": None,
+    "CAL_LEER_PH": (1, ()),
+    "CAL_APLICAR_PH": (2, ()),
+    "CAL_APLICAR_OD": (1, ()),
+    "CAL_APLICAR_TEMP": (1, ()),
+    "BOMBA_PROBAR": (2, ()),
+    "BOMBA_CAUDAL": (2, (1,)),
+    "BOMBA_K": (2, (1,)),
+}
+
+
+def _valor_comando(clave, valor):
+    """Normaliza el valor de un comando. Devuelve (texto, error)."""
+    forma = COMANDOS_PERMITIDOS[clave]
+    if forma is None:
+        return None, None
+    cuantos, vacios = forma
+    trozos = str(valor if valor is not None else "").split(";")
+    if len(trozos) != cuantos:
+        return None, "Faltan datos"
+    limpios = []
+    for i, t in enumerate(trozos):
+        t = t.strip().replace(",", ".")
+        if t == "" and i in vacios:
+            limpios.append("")
+            continue
+        try:
+            n = float(t)
+        except ValueError:
+            return None, "Los valores deben ser números"
+        if n != n or n in (float("inf"), float("-inf")):
+            return None, "Los valores deben ser números finitos"
+        limpios.append(repr(n))
+    return ";".join(limpios), None
+MAX_ORDENES_PENDIENTES = 20
+
+
+def _leer_estado_proceso(conn):
+    """Fila de estado_proceso (lo que publica la app) o None si aún no existe la tabla o la fila."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM estado_proceso WHERE id = 1")
+            return cur.fetchone()
+    except pymysql.MySQLError as e:
+        if not (e.args and e.args[0] == 1146):
+            print(f"[DB] No se pudo leer estado_proceso: {e}")
+        return None
+
+
+def obtener_parametros() -> dict:
+    """Estado de la app + lista de parámetros editables + últimas órdenes, para el formulario."""
+    conn = conectar()
+    if not conn:
+        return {"ok": False, "error": "Sin conexión a la base de datos"}
+    try:
+        ahora = _sin_tz(ahora_tijuana())
+        fila = _leer_estado_proceso(conn)
+        ordenes = []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, tipo, clave, valor, usuario, creada, estado, respuesta, procesada "
+                    "FROM ordenes_remotas ORDER BY id DESC LIMIT 15")
+                ordenes = cur.fetchall()
+        except pymysql.MySQLError as e:
+            if not (e.args and e.args[0] == 1146):
+                raise
+        for o in ordenes:
+            for k in ("creada", "procesada"):
+                if hasattr(o.get(k), "isoformat"):
+                    o[k] = o[k].isoformat()
+
+        if not fila:
+            return {"ok": True, "disponible": False, "ordenes": ordenes,
+                    "motivo": "La app de escritorio todavía no ha publicado su estado. Abre la versión nueva "
+                              "de controlfisicoV2.py en la PC del laboratorio."}
+        parametros = []
+        try:
+            parametros = json.loads(fila.get("parametros") or "[]")
+        except ValueError:
+            pass
+        try:
+            calibracion = json.loads(fila.get("calibracion") or "null")
+        except ValueError:
+            calibracion = None
+        act = fila.get("actualizado")
+        edad = int((ahora - act).total_seconds()) if act else None
+        return {
+            "ok": True, "disponible": True, "edad_s": edad,
+            "version": fila.get("version_app"),
+            "etapa": fila.get("etapa"), "emergencia": bool(fila.get("emergencia")),
+            "naoh": {
+                "bloqueada": bool(fila.get("naoh_bloqueada")),
+                "total_ml": fila.get("naoh_total_ml"), "pulso_ml": fila.get("naoh_pulso_ml"),
+                "pulsos_seguidos": fila.get("naoh_pulsos_seguidos"),
+            },
+            "parametros": parametros, "ordenes": ordenes, "calibracion": calibracion,
+        }
+    except Exception as e:
+        print(f"[DB] Error obteniendo parámetros: {e}")
+        return {"ok": False, "error": "Error al consultar la base de datos"}
+    finally:
+        conn.close()
+
+
+def crear_orden(tipo: str, clave: str, valor, usuario: str) -> dict:
+    """Deja una orden pendiente. Valida aquí (defensa en profundidad) y la app vuelve a validar."""
+    if tipo not in ("PARAM", "CMD"):
+        return {"ok": False, "error": "Tipo de orden no válido"}
+    conn = conectar()
+    if not conn:
+        return {"ok": False, "error": "Sin conexión a la base de datos"}
+    try:
+        if tipo == "CMD":
+            if clave not in COMANDOS_PERMITIDOS:
+                return {"ok": False, "error": "Comando no permitido"}
+            valor_txt, error = _valor_comando(clave, valor)
+            if error:
+                return {"ok": False, "error": error}
+        else:
+            fila = _leer_estado_proceso(conn)
+            try:
+                lista = json.loads((fila or {}).get("parametros") or "[]")
+            except ValueError:
+                lista = []
+            p = next((x for x in lista if x.get("clave") == clave), None)
+            if p is None:
+                return {"ok": False, "error": "Parámetro desconocido (la app aún no publicó su lista)"}
+            try:
+                num = float(str(valor).strip().replace(",", "."))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "El valor debe ser un número"}
+            if num != num or num in (float("inf"), float("-inf")):
+                return {"ok": False, "error": "El valor debe ser un número finito"}
+            if p.get("entero") and num != int(num):
+                return {"ok": False, "error": "El valor debe ser un número entero"}
+            if not (p["min"] <= num <= p["max"]):
+                return {"ok": False, "error": f"Debe estar entre {p['min']:g} y {p['max']:g} {p.get('unidad', '')}"}
+            valor_txt = repr(int(num)) if p.get("entero") else repr(float(num))
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM ordenes_remotas WHERE estado = 'pendiente'")
+            if int(cur.fetchone()["n"]) >= MAX_ORDENES_PENDIENTES:
+                return {"ok": False, "error": "Hay demasiadas órdenes pendientes: la app de escritorio no las está leyendo"}
+            # Una orden nueva sobre el mismo parámetro reemplaza a la pendiente anterior.
+            cur.execute(
+                "UPDATE ordenes_remotas SET estado = 'sustituida', procesada = %s "
+                "WHERE estado = 'pendiente' AND tipo = %s AND clave = %s",
+                (ahora_tijuana().strftime("%Y-%m-%d %H:%M:%S"), tipo, clave))
+            cur.execute(
+                "INSERT INTO ordenes_remotas (tipo, clave, valor, usuario, creada) VALUES (%s, %s, %s, %s, %s)",
+                (tipo, clave, valor_txt, (usuario or "web")[:50], ahora_tijuana().strftime("%Y-%m-%d %H:%M:%S")))
+            orden_id = cur.lastrowid
+        conn.commit()
+        return {"ok": True, "id": orden_id}
+    except pymysql.MySQLError as e:
+        if e.args and e.args[0] == 1146:
+            return {"ok": False, "error": "Faltan las tablas del control remoto: abre la app de escritorio nueva una vez"}
+        print(f"[DB] Error creando orden: {e}")
+        return {"ok": False, "error": "No se pudo guardar la orden"}
+    except Exception as e:
+        print(f"[DB] Error creando orden: {e}")
+        return {"ok": False, "error": "No se pudo guardar la orden"}
     finally:
         conn.close()

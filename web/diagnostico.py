@@ -166,7 +166,7 @@ def _analizar_calibracion(calibraciones):
 
 
 def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eventos_naoh,
-                          pulsos_corrida, calibraciones, emergencia, inicio):
+                          pulsos_corrida, calibraciones, emergencia, inicio, estado_proceso=None):
     """Arma el paquete completo del panel de diagnóstico.
 
     ahora            datetime ingenuo en hora de Tijuana (como se guarda en la base)
@@ -177,6 +177,8 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
     eventos_naoh     últimos eventos 'Feedback NaOH' (nuevo -> viejo)
     pulsos_corrida   cuántos pulsos de NaOH hubo en la corrida
     calibraciones    filas de calibracion_sensores, nueva -> vieja
+    estado_proceso   fila de estado_proceso (lo que publica la app de escritorio) o None. Si tiene
+                     menos de 60 s se usa en lugar de inferir: etapa real, NaOH real, voltaje de OD.
     """
     alertas = []
 
@@ -200,10 +202,22 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
     valor_ph = _f(ultima_fila.get("ph")) if ultima_fila else None
     valor_od = _f(ultima_fila.get("od600")) if ultima_fila else None
 
+    # ---- estado publicado por la app (si está fresco)
+    ep = None
+    edad_ep = _seg(ahora, estado_proceso.get("actualizado")) if estado_proceso else None
+    if estado_proceso and edad_ep is not None and edad_ep <= 60:
+        ep = estado_proceso
+    elif estado_proceso and edad_ep is not None and ultima_fila is not None and edad is not None and edad <= 25:
+        alerta("aviso", f"La app de escritorio no publica su estado desde hace {edad_ep // 60} min "
+                        f"({edad_ep % 60} s): las órdenes desde el SCADA quedarían pendientes.")
+
     # ---- etapa
-    etapa = inferir_etapa(emergencia, eventos_etapa, ultima_fila, inicio)
+    if ep and ep.get("etapa"):
+        etapa, etapa_inferida = ep["etapa"], False
+    else:
+        etapa, etapa_inferida = inferir_etapa(emergencia, eventos_etapa, ultima_fila, inicio), True
     etapa_info = {
-        "etapa": etapa, "inferida": True,
+        "etapa": etapa, "inferida": etapa_inferida,
         "inicio_corrida": _iso(inicio),
         "duracion_min": int((ahora - inicio).total_seconds() // 60) if inicio else None,
         "pulsos_naoh_corrida": pulsos_corrida,
@@ -282,6 +296,10 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
         if d.startswith("Dosificación de NaOH rehabilitada"):
             break
 
+    if ep:                                  # lo que la app dice ahora manda sobre lo deducido de eventos
+        bloqueada = bool(ep.get("naoh_bloqueada"))
+        if ep.get("naoh_total_ml") is not None:
+            naoh_total = float(ep["naoh_total_ml"])
     ultimo_pulso_s = _seg(ahora, eventos_naoh[0]["hora"]) if eventos_naoh else None
     estado_ph, resumen_ph = "ok", "En rango"
     if valor_ph is None:
@@ -322,6 +340,7 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
         "minutos_bajo": minutos_bajo,
         "pulsos_hora": len(pulsos_hora), "ultimo_pulso_s": ultimo_pulso_s,
         "ultimos_cambios": cambios, "bloqueada": bloqueada, "naoh_total_ml": naoh_total,
+        "pulso_actual_ml": _f(ep.get("naoh_pulso_ml")) if ep else None,
         "sin_efecto": sin_efecto, "estado": estado_ph, "resumen": resumen_ph,
     }
 
@@ -348,7 +367,29 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
     elif sin_flujo:
         resumen_od += f" · {len(sin_flujo)} verificación(es) sin flujo en {VENTANA_FLUJO_MIN} min"
         alerta("info", f"{len(sin_flujo)} de {len(verif)} verificaciones de flujo de OD sin flujo.")
+    # voltaje crudo y blanco (solo si la app los publica)
+    v_od = _f(ep.get("v_od")) if ep else None
+    v_ph_crudo = _f(ep.get("v_ph")) if ep else None
+    v0 = _f(ep.get("od_v0")) if ep else None
+    cociente = (v_od / v0) if (v_od is not None and v0 and v0 > 0) else None
+    if ep:
+        if v0 is not None and v0 <= 0:
+            estado_od = "aviso"
+            resumen_od += " · sin blanco guardado en el Arduino"
+            alerta("aviso", "El Arduino no tiene blanco de OD guardado (V0 = 0): el OD600 marcará 0. Captura el "
+                            "blanco con medio estéril, sin células, en el módulo óptico.")
+        if v_od is not None and not (0.05 <= v_od <= 4.95):
+            estado_od = "aviso"
+            resumen_od += f" · voltaje de OD fuera de rango ({v_od:.2f} V)"
+            alerta("aviso", f"El sensor de OD mide {v_od:.2f} V, fuera de 0.05 a 4.95 V: desconectado, sin "
+                            "luz o saturado.")
+        elif cociente is not None and cero_constante and cociente >= 1:
+            alerta("aviso", f"V = {v_od:.3f} V es igual o mayor al blanco V0 = {v0:.3f} V, así que el OD calculado "
+                            "sale en 0. Suele significar que el blanco se tomó con el cultivo adentro, o que el "
+                            "módulo óptico no tiene líquido (aire o muestra estancada).")
     od = {
+        "v_od": v_od, "v_ph_crudo": v_ph_crudo, "od_v0": v0, "cociente": cociente,
+        "raw_edad_s": _seg(ahora, ep.get("raw_ts")) if ep and ep.get("raw_ts") else None,
         "valor": valor_od, "cero_constante": cero_constante,
         "verificaciones": len(verif), "sin_flujo": len(sin_flujo),
         "ultima_verificacion": verif[0]["descripcion"] if verif else None,
@@ -369,6 +410,9 @@ def construir_diagnostico(ahora, ultima_fila, filas, eventos, eventos_etapa, eve
         "ultima_lectura": _iso(t_ultima),
         "ultima_lectura_s": edad,
         "emergencia": bool(emergencia),
+        "app": ({"edad_s": edad_ep, "version": estado_proceso.get("version_app")}
+                if estado_proceso else None),
+        "app_conectada": ep is not None,
         "etapa": etapa_info,
         "temperatura": temperatura,
         "ph": ph,

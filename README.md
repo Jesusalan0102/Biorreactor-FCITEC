@@ -154,3 +154,12 @@ Desde el SCADA (`/`) puedes:
 Quien tenga sesión en el SCADA puede cambiar estos parámetros. El paro de emergencia sigue funcionando igual.
 La app hace un `RAW` cada 15 s y un `CALGET` cada 60 s al Arduino para poder mostrar el voltaje de OD y el blanco
 (no lo hace con la ventana de calibración abierta).
+
+### Calibración y pruebas desde el SCADA web
+
+El panel «CALIBRACIÓN Y PRUEBAS» repite lo que hace la ventana «Calibración de Sensores» y «Iniciar Cultivo» de la
+app de escritorio: pH de 2 puntos, OD600 (blanco + muestra), offset de temperatura, prueba de bombas, caudal y K del
+sensor de flujo. La web solo deja órdenes en `ordenes_remotas`; la app lee el voltaje, calcula con los mismos límites
+que la ventana (separación mínima de voltaje, slope máximo 50, offset máximo 10 °C) y aplica. Sigue siendo necesario
+que alguien ponga físicamente el sensor en cada buffer o muestra. La conexión del puerto COM es local y no se controla
+desde la web.

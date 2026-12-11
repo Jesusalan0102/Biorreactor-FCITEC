@@ -48,7 +48,9 @@ function pintarDiagnostico(d) {
     meta.textContent = d.error || "No se pudo obtener el diagnóstico";
     return;
   }
-  meta.textContent = `Última lectura ${hace(d.ultima_lectura_s)} · actualizado ${new Date().toLocaleTimeString("es-MX")}`;
+  meta.textContent = `Última lectura ${hace(d.ultima_lectura_s)} · ` +
+    (d.app_conectada ? "app de escritorio conectada" : "sin estado reciente de la app de escritorio") +
+    ` · actualizado ${new Date().toLocaleTimeString("es-MX")}`;
 
   if (!d.alertas.length) {
     lista.appendChild(el("li", "ok", "Sin alertas: todo dentro de lo esperado."));
@@ -57,7 +59,7 @@ function pintarDiagnostico(d) {
 
   const e = d.etapa;
   cards.appendChild(tarjeta(
-    "ETAPA (inferida)", ETAPAS[e.etapa] || e.etapa,
+    e.inferida ? "ETAPA (inferida)" : "ETAPA", ETAPAS[e.etapa] || e.etapa,
     [e.inicio_corrida ? `Corrida iniciada hace ${duracion(e.duracion_min)}` : "Sin corrida activa",
      `Pulsos de NaOH en la corrida: ${e.pulsos_naoh_corrida}`],
     e.etapa === "EMERGENCIA" ? "critico" : "ok"));
@@ -78,7 +80,8 @@ function pintarDiagnostico(d) {
      p.ultimo_pulso_s !== null ? `Último pulso ${hace(p.ultimo_pulso_s)}` : "Sin pulsos de NaOH registrados",
      cambios ? `Efecto de los últimos pulsos: ${cambios}` : null,
      p.minutos_bajo !== null && p.bajo_continuo ? `Bajo el mínimo (${p.minimo}) al menos ${p.minutos_bajo} min` : null,
-     p.naoh_total_ml !== null ? `NaOH total dosificado: ${p.naoh_total_ml} mL` : null],
+     p.naoh_total_ml !== null ? `NaOH total dosificado: ${p.naoh_total_ml} mL` : null,
+     p.pulso_actual_ml !== null && p.pulso_actual_ml !== undefined ? `Volumen del pulso actual: ${p.pulso_actual_ml} mL` : null],
     p.estado));
 
   const o = d.od;
@@ -87,7 +90,12 @@ function pintarDiagnostico(d) {
     [o.resumen,
      `Verificaciones de flujo (30 min): ${o.sin_flujo} sin flujo de ${o.verificaciones}`,
      o.ultima_verificacion ? `Última ${hace(o.ultima_verificacion_s)}: ${o.ultima_verificacion}` : null,
-     `Bomba de OD: ${o.bomba_on ? "encendida ahora" : "apagada ahora"}`],
+     `Bomba de OD: ${o.bomba_on ? "encendida ahora" : "apagada ahora"}`,
+     o.v_od !== null && o.v_od !== undefined
+       ? `Voltaje crudo OD: ${fmt(o.v_od, 3)} V · blanco guardado V0: ${fmt(o.od_v0, 3)} V` +
+         (o.cociente !== null && o.cociente !== undefined ? ` · V/V0 = ${fmt(o.cociente, 3)}` : "") +
+         (o.raw_edad_s !== null && o.raw_edad_s !== undefined ? ` (${hace(o.raw_edad_s)})` : "")
+       : null],
     o.estado));
 
   const cuerpo = document.querySelector("#diag-calibracion tbody");

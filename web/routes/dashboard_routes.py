@@ -74,3 +74,47 @@ async def api_eventos(request: Request, categoria: str = Query("todos"), limite:
         return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
     eventos = await run_in_threadpool(db.obtener_eventos_filtrados, categoria, limite)
     return {"ok": True, "eventos": eventos}
+
+
+# ---------------- Parámetros y órdenes remotas ----------------
+async def _cuerpo_json(request: Request):
+    """Solo acepta JSON: un formulario enviado desde otro sitio no puede mandar este tipo de contenido
+    sin permiso del navegador, lo que evita que una página ajena dispare cambios con tu sesión."""
+    if "application/json" not in request.headers.get("content-type", ""):
+        return None
+    try:
+        data = await request.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@router.get("/api/parametros")
+async def api_parametros(request: Request):
+    if not usuario_logueado(request):
+        return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
+    return await run_in_threadpool(db.obtener_parametros)
+
+
+@router.post("/api/parametros")
+async def api_parametros_cambiar(request: Request):
+    usuario = usuario_logueado(request)
+    if not usuario:
+        return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
+    datos = await _cuerpo_json(request)
+    if datos is None or "clave" not in datos or "valor" not in datos:
+        return JSONResponse({"ok": False, "error": "Solicitud no válida"}, status_code=400)
+    res = await run_in_threadpool(db.crear_orden, "PARAM", str(datos["clave"]), datos["valor"], usuario)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@router.post("/api/ordenes")
+async def api_ordenes(request: Request):
+    usuario = usuario_logueado(request)
+    if not usuario:
+        return JSONResponse({"ok": False, "error": "No autenticado"}, status_code=401)
+    datos = await _cuerpo_json(request)
+    if datos is None or "comando" not in datos:
+        return JSONResponse({"ok": False, "error": "Solicitud no válida"}, status_code=400)
+    res = await run_in_threadpool(db.crear_orden, "CMD", str(datos["comando"]), datos.get("valor"), usuario)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
