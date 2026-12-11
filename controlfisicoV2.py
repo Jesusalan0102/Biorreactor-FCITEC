@@ -18,11 +18,12 @@ import pymysql
 import bcrypt
 from respaldo_local import RespaldoLocal
 from esquema_bd import migrar_esquema
+import ordenes_remotas
 from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, ph_valido
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-05b (prueba 24 h)"
+VERSION_APP = "2026-12-10 (prueba 24 h + SCADA remoto)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -1316,6 +1317,12 @@ class DashboardApp(ctk.CTk):
         self._serial_perdido = False             # True mientras el COM está caído
         self._sin_datos_avisado = False          # evento 'sin telemetría' ya registrado
         self.EDAD_MAX_TELEMETRIA = 15            # s: más viejo que esto ya no es 'en vivo'
+        # --- Órdenes remotas y estado publicado para el SCADA web (ver ordenes_remotas.py) ---
+        self._ordenes_vistas = set()      # ids de órdenes ya tratadas en esta sesión (evita doble aplicación)
+        self._params_firma = None         # firma de la última lista de parámetros publicada
+        self._params_ts = 0.0             # cuándo se publicó por última vez la lista completa
+        self._ts_raw_poll = 0.0           # último RAW pedido al Arduino (voltaje crudo de pH y OD)
+        self._ts_calget_poll = 0.0        # último CALGET pedido (trae el blanco de OD guardado)
         self._evitar_suspension()
         self.ventana_parametros = None
         self.cargar_parametros()
@@ -1974,6 +1981,8 @@ class DashboardApp(ctk.CTk):
         if self.serial and self.serial.is_open:
             self.solicitar_flujo()
 
+        self._ciclo_remoto()
+
     def get_db_conn(self):
         """Devuelve una conexión persistente y viva a la BD, reconectando
         automáticamente si el servidor la cerró (evita el error 2013 'Lost
@@ -2060,6 +2069,10 @@ class DashboardApp(ctk.CTk):
                 print(f"[BD] Migración automática: {mensaje}")
         except Exception as e:
             print(f"[BD] No se pudo verificar el esquema: {e}")
+        try:
+            ordenes_remotas.asegurar_tablas(conn)
+        except Exception as e:
+            print(f"[BD] No se pudieron crear las tablas del SCADA remoto: {e}")
 
     def _lanzar_guardado(self, temp, ph, od600):
         """Un solo guardado a la vez. Si el anterior sigue ocupado (BD lenta o caída), la lectura va
@@ -2879,6 +2892,7 @@ class DashboardApp(ctk.CTk):
 
         self._en_hilo_bd(self._consultar_estado_control, callback=self._procesar_estado_control,
                          clave="control")
+        self._en_hilo_bd(self._consultar_ordenes, callback=self._procesar_ordenes, clave="ordenes")
 
         if self.is_running:
             self._after_ids['emergencia'] = self.after(3000, self.chequear_emergencia_periodico)
@@ -2950,6 +2964,140 @@ class DashboardApp(ctk.CTk):
         except Exception as e:
             print(f"Error al resetear comando_reanudar: {e}")
             self.db_conn = None
+
+    # ---------------- Órdenes remotas y estado para el SCADA web ----------------
+
+    def _calibracion_abierta(self):
+        v = self.ventana_calibracion
+        try:
+            return v is not None and v.winfo_exists()
+        except Exception:
+            return False
+
+    def _ciclo_remoto(self):
+        """Cada 5 s (hilo de la GUI): pide al Arduino el voltaje crudo y el blanco de OD para poder
+        verlos desde la web, y publica el estado. Nunca debe interrumpir el ciclo de control."""
+        try:
+            ahora = time.time()
+            if self.serial and self.serial.is_open and not self._calibracion_abierta():
+                if ahora - self._ts_raw_poll >= 15:
+                    self._ts_raw_poll = ahora
+                    self.solicitar_raw()
+                if ahora - self._ts_calget_poll >= 60:
+                    self._ts_calget_poll = ahora
+                    self.solicitar_calibracion_actual()
+            self._publicar_estado_ahora()
+        except Exception as e:
+            print(f"[REMOTO] Error al preparar el estado para el SCADA: {e}")
+
+    def _publicar_estado_ahora(self):
+        """Arma la foto del estado (hilo de la GUI) y la manda a la BD en un hilo aparte."""
+        ahora = time.time()
+        estado = ordenes_remotas.construir_estado(
+            self, ESQUEMA_PARAMETROS, datetime.now(TZ_TIJUANA), VERSION_APP)
+        parametros_json = None
+        lista = ordenes_remotas.lista_parametros(self, ESQUEMA_PARAMETROS)
+        firma = ordenes_remotas.firma_parametros(lista)
+        if firma != self._params_firma or ahora - self._params_ts >= 60:
+            parametros_json = firma
+            self._params_firma = firma
+            self._params_ts = ahora
+        self._en_hilo_bd(self._publicar_estado_bd, estado, parametros_json, clave="estado")
+
+    @_con_candado_bd
+    def _publicar_estado_bd(self, estado, parametros_json):
+        """Hilo de BD: escribe la fila única de estado_proceso."""
+        conn = self.get_db_conn()
+        if not conn:
+            return
+        try:
+            ordenes_remotas.publicar_estado(conn, estado, parametros_json)
+        except pymysql.MySQLError as e:
+            if e.args and e.args[0] == 1146:          # la tabla aún no existe: se crea y se reintenta solo
+                try:
+                    ordenes_remotas.asegurar_tablas(conn)
+                except Exception as e2:
+                    print(f"[REMOTO] No se pudieron crear las tablas: {e2}")
+            else:
+                print(f"[REMOTO] No se pudo publicar el estado: {e}")
+                self.db_conn = None
+            self._params_firma = None                  # fuerza reenviar la lista completa
+        except Exception as e:
+            print(f"[REMOTO] No se pudo publicar el estado: {e}")
+            self.db_conn = None
+            self._params_firma = None
+
+    @_con_candado_bd
+    def _consultar_ordenes(self):
+        """Hilo de BD: órdenes pendientes que dejó el SCADA web."""
+        conn = self.get_db_conn()
+        if not conn:
+            return None
+        try:
+            return ordenes_remotas.leer_pendientes(conn)
+        except pymysql.MySQLError as e:
+            if not (e.args and e.args[0] == 1146):     # tabla aún no creada: no es un error
+                print(f"[REMOTO] No se pudieron leer órdenes: {e}")
+                self.db_conn = None
+            return None
+        except Exception as e:
+            print(f"[REMOTO] No se pudieron leer órdenes: {e}")
+            self.db_conn = None
+            return None
+
+    def _procesar_ordenes(self, ordenes):
+        """Hilo principal (callback de _en_hilo_bd): aplica las órdenes, una por una, y las marca."""
+        if not ordenes or not self.winfo_exists():
+            return
+        ahora = datetime.now(TZ_TIJUANA)
+        resultados = []
+        for o in ordenes:
+            if o['id'] in self._ordenes_vistas:
+                continue
+            self._ordenes_vistas.add(o['id'])
+            try:
+                estado, respuesta, evento = ordenes_remotas.procesar_orden(self, o, ESQUEMA_PARAMETROS, ahora)
+            except Exception as e:
+                estado, respuesta, evento = "rechazada", f"Error interno: {e}", None
+            print(f"[REMOTO] Orden {o['id']} ({o.get('tipo')} {o.get('clave')}={o.get('valor')}) → {estado}: {respuesta}")
+            resultados.append((o['id'], estado, respuesta))
+            if evento:
+                self._en_hilo_bd(self.registrar_evento_bd, evento[:250])
+            elif estado in ("rechazada", "caducada"):
+                self._en_hilo_bd(self.registrar_evento_bd,
+                                 f"Orden remota {estado} ({o.get('clave')}): {respuesta}"[:250])
+        self._en_hilo_bd(self._marcar_ordenes_bd, resultados, ahora)
+        self._params_firma = None      # fuerza reenviar la lista de parámetros con los valores nuevos
+        try:
+            self._publicar_estado_ahora()   # la web ve el resultado enseguida, sin esperar al ciclo de 5 s
+        except Exception as e:
+            print(f"[REMOTO] No se pudo publicar el estado tras la orden: {e}")
+
+    @_con_candado_bd
+    def _marcar_ordenes_bd(self, resultados, ahora):
+        conn = self.get_db_conn()
+        if not conn:
+            return
+        try:
+            ordenes_remotas.marcar(conn, resultados, ahora)
+        except Exception as e:
+            print(f"[REMOTO] No se pudieron marcar las órdenes: {e}")
+            self.db_conn = None
+
+    def desbloquear_naoh(self):
+        """Rehabilita la dosificación de NaOH tras rellenar el depósito. Sin esto, una vez bloqueada
+        ('el pH no responde') solo se levantaba cuando el pH subía solo a mínimo + histéresis. Las
+        protecciones de sensor de pH en falla y de pH alto siguen activas por separado."""
+        est = self._ph_estado
+        estaba = bool(est['bloqueado'])
+        est['bloqueado'] = False
+        est['dosis_consecutivas'] = 0
+        est['volumen_actual_ml'] = self.ph_dosificacion['volumen_base_ml']
+        est['ultimo_fin_bombeo'] = None
+        texto = ("Dosificación de NaOH rehabilitada" if estaba else
+                 "La dosificación de NaOH no estaba bloqueada; se reinició el volumen de pulso al valor base")
+        print(f"[pH] {texto}")
+        return texto
 
     # ---------------- Calibración de sensores ----------------
 

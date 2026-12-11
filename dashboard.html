@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard SCADA · Biorreactor</title>
+<link rel="stylesheet" href="/static/css/style.css">
+<script src="/static/js/chart.umd.min.js"></script>
+</head>
+<body class="dashboard-body">
+
+  <header class="topbar">
+    <h1>DASHBOARD SCADA v2026</h1>
+    <div class="topbar-right">
+      <span id="status-dot" class="status offline">● OFFLINE</span>
+      <button id="btn-paro" class="btn-danger">PARO DE EMERGENCIA</button>
+      <button id="btn-reanudar" class="btn-success">REANUDAR SISTEMA</button>
+      <span class="user-tag">{{ username }}</span>
+      <a href="/logout" class="btn-secondary">CERRAR SESIÓN</a>
+    </div>
+  </header>
+
+  <section class="overview">
+    <div class="panel">
+      <h2>DIAGRAMA DE PROCESO</h2>
+      {% include "pid_svg.html" %}
+    </div>
+
+    <div class="panel gauges-panel">
+      <h2>VARIABLES DEL PROCESO</h2>
+      <div class="gauges-row">
+        <div class="gauge-box"><canvas id="gauge-temp" width="220" height="180"></canvas></div>
+        <div class="gauge-box"><canvas id="gauge-ph" width="220" height="180"></canvas></div>
+        <div class="gauge-box"><canvas id="gauge-od" width="220" height="180"></canvas></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel diag-panel">
+    <h2>DIAGNÓSTICO REMOTO</h2>
+    <div id="diag-meta" class="diag-meta">Cargando diagnóstico…</div>
+    <ul id="diag-alertas" class="diag-alertas"></ul>
+    <div id="diag-cards" class="diag-cards"></div>
+    <h3 class="diag-sub">Calibración vigente (guardada en la base)</h3>
+    <table id="diag-calibracion" class="diag-tabla">
+      <thead><tr><th>Sensor</th><th>Pendiente</th><th>Offset</th><th>V blanco</th><th>Fecha</th><th>Notas</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="diag-nota">Con la app de escritorio actualizada, la etapa, el NaOH y el voltaje crudo de OD vienen de la
+      propia app. Si no está publicando su estado, la etapa se infiere de los eventos y los relés y el voltaje
+      de OD no aparece.</p>
+  </section>
+
+  <section class="panel diag-panel" id="panel-parametros">
+    <h2>PARÁMETROS Y CONTROL REMOTO</h2>
+    <div id="par-estado" class="diag-meta">Cargando…</div>
+    <div id="par-naoh" class="par-naoh"></div>
+    <div id="par-tabs" class="filtros"></div>
+    <div id="par-cuerpo"></div>
+    <p class="diag-nota">Los cambios no se aplican desde aquí: quedan como orden pendiente y la app de escritorio
+      del laboratorio las valida con sus propios rangos y las aplica (hasta ~3 s después). Una orden que no se
+      ejecuta en 15 min caduca. Los cambios quedan guardados en parametros_proceso.json de esa PC.</p>
+    <h3 class="diag-sub">Últimas órdenes</h3>
+    <table id="par-ordenes" class="diag-tabla">
+      <thead><tr><th>Hora</th><th>Usuario</th><th>Orden</th><th>Estado</th><th>Respuesta de la app</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="panel diag-panel">
+    <h2>BITÁCORA FILTRADA</h2>
+    <div id="filtros-eventos" class="filtros">
+      <button data-cat="todos" class="activo">Todos</button>
+      <button data-cat="alarmas">Alarmas y fallas</button>
+      <button data-cat="ph">pH / NaOH</button>
+      <button data-cat="flujo">Flujo</button>
+      <button data-cat="sensores">Sensores</button>
+      <button data-cat="induccion">IPTG / Cosecha</button>
+      <button data-cat="calibracion">Calibración</button>
+    </div>
+    <div class="tabla-scroll">
+      <table id="eventos-filtrados" class="diag-tabla">
+        <thead><tr><th>Fecha y hora</th><th>Descripción</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="charts panel">
+    <h2>HISTÓRICO</h2>
+    <div class="charts-grid">
+      <canvas id="chart-temp" height="110"></canvas>
+      <canvas id="chart-ph" height="110"></canvas>
+      <canvas id="chart-od" height="110"></canvas>
+    </div>
+  </section>
+
+  <section class="events panel">
+    <h2>REGISTRO DE EVENTOS</h2>
+    <table id="events-table">
+      <thead><tr><th>Hora</th><th>Descripción</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <script src="/static/js/gauges.js"></script>
+  <script src="/static/js/pid.js"></script>
+  <script src="/static/js/dashboard.js"></script>
+  <script src="/static/js/diagnostico.js"></script>
+  <script src="/static/js/parametros.js"></script>
+</body>
+</html>
