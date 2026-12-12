@@ -136,30 +136,3 @@ cultivo**. Con relé mecánico usa una ventana larga (≥ 60 s) para no desgasta
 mientras tanto el panel muestra `EMERGENCIA · REANUDANDO…` y deja de decir `EMERGENCIA` solo cuando la PC
 confirma. Las órdenes remotas ya no abren ventanas emergentes en la PC (eran modales y congelaban la cola
 que procesa las órdenes de la BD hasta que alguien pulsara «Aceptar»).
-
-## Diagnóstico y control remoto desde el SCADA web
-
-La app de escritorio publica cada ~5 s su estado en la tabla `estado_proceso` (etapa, NaOH dosificado,
-voltaje crudo de pH y OD, blanco de OD guardado en el Arduino y la lista de parámetros con su rango) y lee
-cada ~3 s las órdenes pendientes de `ordenes_remotas`. Las dos tablas se crean solas al abrir la app
-(`ordenes_remotas.py`) y también están en `schema_bd.sql`.
-
-Desde el SCADA (`/`) puedes:
-- **Ver** el diagnóstico: alertas, etapa, pH/NaOH, bomba de OD y flujo, sensor de temperatura, calibración vigente y bitácora filtrada.
-- **Cambiar parámetros** de dosificación, control y flujo. La web solo deja la orden; la app la valida con sus
-  propios rangos (`ESQUEMA_PARAMETROS`), la aplica y la guarda en `parametros_proceso.json` de esa PC. Una orden
-  que no se ejecuta en 15 min caduca.
-- **Rehabilitar la dosificación de NaOH** tras rellenar el depósito (si no, una vez bloqueada solo se levantaba cuando el pH subía solo).
-
-Quien tenga sesión en el SCADA puede cambiar estos parámetros. El paro de emergencia sigue funcionando igual.
-La app hace un `RAW` cada 15 s y un `CALGET` cada 60 s al Arduino para poder mostrar el voltaje de OD y el blanco
-(no lo hace con la ventana de calibración abierta).
-
-### Calibración y pruebas desde el SCADA web
-
-El panel «CALIBRACIÓN Y PRUEBAS» repite lo que hace la ventana «Calibración de Sensores» y «Iniciar Cultivo» de la
-app de escritorio: pH de 2 puntos, OD600 (blanco + muestra), offset de temperatura, prueba de bombas, caudal y K del
-sensor de flujo. La web solo deja órdenes en `ordenes_remotas`; la app lee el voltaje, calcula con los mismos límites
-que la ventana (separación mínima de voltaje, slope máximo 50, offset máximo 10 °C) y aplica. Sigue siendo necesario
-que alguien ponga físicamente el sensor en cada buffer o muestra. La conexión del puerto COM es local y no se controla
-desde la web.

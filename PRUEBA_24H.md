@@ -57,3 +57,7 @@ Pestaña **Actions** → "Compilar app de escritorio" → **Run workflow**. Al t
 `parametros_proceso.json` y `respaldo_bioreactor/` también se crean en esa carpeta.
 - Windows: SmartScreen puede avisar ("más información → ejecutar de todos modos"). Driver USB del Arduino/CH340 si hace falta.
 - macOS: sin firmar; la primera vez, clic derecho → Abrir (o `xattr -cr Bioreactor.app`).
+
+## Reporte del cultivo (Excel + PDF)
+
+Al terminar la cosecha (etapa `DONE`) la app genera sola `reportes/Reporte_cultivo_AAAAMMDD_HHMM.xlsx` y `.pdf`; el botón **Generar Reporte** lo hace en cualquier momento (con los datos hasta ese instante). Contiene resumen y evaluación (inducción, cosecha, % de tiempo en rango de temperatura y pH, huecos de datos, paros), gráficas con las etapas marcadas, datos completos, eventos, parámetros usados y calibración. Los datos salen de la BD (más lo pendiente en `respaldo_bioreactor`); si la BD no responde, el reporte lo indica. El registro del cultivo vive en `cultivo_actual.json`, así que el reporte se puede generar aunque la app se reinicie.

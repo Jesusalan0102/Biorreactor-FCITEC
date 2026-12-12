@@ -11,19 +11,20 @@ import queue
 import threading
 import time
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import sys
 import pymysql
 import bcrypt
 from respaldo_local import RespaldoLocal
 from esquema_bd import migrar_esquema
-import ordenes_remotas
 from control_limites import LimiteOnOff, ControlCalefactor, temperatura_valida, ph_valido
+import json
+import reporte_cultivo
 from dotenv import load_dotenv
 
 TZ_TIJUANA = ZoneInfo("America/Tijuana")
-VERSION_APP = "2026-12-11 (prueba 24 h + SCADA remoto + calibración web)"
+VERSION_APP = "2026-12-09 (prueba 24 h)"
 
 def _carpeta_base():
     """Carpeta donde viven .env, parametros_proceso.json, isrgrootx1.pem y
@@ -153,6 +154,8 @@ FUENTE_DIGITAL = "Consolas"
 
 
 PARAMS_ARCHIVO = os.path.join(BASE_DIR, "parametros_proceso.json")
+CULTIVO_ARCHIVO = os.path.join(BASE_DIR, "cultivo_actual.json")   # hitos del cultivo en curso (sobrevive a reinicios)
+CARPETA_REPORTES = os.path.join(BASE_DIR, "reportes")             # aquí quedan los reportes .xlsx y .pdf
 
 # (pestaña, grupo, etiqueta, unidad, ruta dentro de DashboardApp, mínimo, máximo, entero)
 ESQUEMA_PARAMETROS = [
@@ -836,6 +839,10 @@ class LoginApp(ctk.CTk):
             # está registrado en su __init__) y termina solo cuando este se cierra.
             print("Cerrando ventana de login...")
             self.destroy()
+            # Al destruir la ventana de login, Tkinter se queda SIN ventana "por defecto" y cualquier
+            # fuente, variable o ventana emergente creada sin indicar su raíz falla con "Too early to
+            # use font: no default root window". El dashboard pasa a ser la ventana por defecto.
+            tk._default_root = dashboard
 
 
 class LedIndicador(ctk.CTkFrame):
@@ -1090,6 +1097,7 @@ class DashboardApp(ctk.CTk):
 
     def __init__(self, usuario_id=None):
         super().__init__()
+        tk._default_root = self      # ver LoginApp.verificar_login: sin esto fallan fuentes/avisos tras cerrar el login
         self.usuario_id = usuario_id
         self.title("Dashboard BIOREACTOR")
         self.update_idletasks()
@@ -1312,17 +1320,13 @@ class DashboardApp(ctk.CTk):
         self._ultima_telemetria_ts = None
         # --- Resistencia a fallas para pruebas de 24 h ---
         self.respaldo = RespaldoLocal(os.path.join(BASE_DIR, "respaldo_bioreactor"))          # cola CSV si la BD no responde
+        self._cultivo = self._cultivo_cargar()   # registro del cultivo (inicio, hitos de etapa) para el reporte
+        self._reporte_en_curso = False
         self._puerto_reconexion = None           # último COM usado (para reconectar solo)
         self._reconexion_id = None
         self._serial_perdido = False             # True mientras el COM está caído
         self._sin_datos_avisado = False          # evento 'sin telemetría' ya registrado
         self.EDAD_MAX_TELEMETRIA = 15            # s: más viejo que esto ya no es 'en vivo'
-        # --- Órdenes remotas y estado publicado para el SCADA web (ver ordenes_remotas.py) ---
-        self._ordenes_vistas = set()      # ids de órdenes ya tratadas en esta sesión (evita doble aplicación)
-        self._params_firma = None         # firma de la última lista de parámetros publicada
-        self._params_ts = 0.0             # cuándo se publicó por última vez la lista completa
-        self._ts_raw_poll = 0.0           # último RAW pedido al Arduino (voltaje crudo de pH y OD)
-        self._ts_calget_poll = 0.0        # último CALGET pedido (trae el blanco de OD guardado)
         self._evitar_suspension()
         self.ventana_parametros = None
         self.cargar_parametros()
@@ -1453,6 +1457,11 @@ class DashboardApp(ctk.CTk):
                                             hover_color="#00695c", width=140, corner_radius=10,
                                             command=self.abrir_parametros)
         self.btn_parametros.pack(pady=4)
+
+        self.btn_reporte = ctk.CTkButton(botonera_right, text="Generar Reporte", fg_color="#455a64",
+                                         hover_color="#37474f", width=140, corner_radius=10,
+                                         command=self._dialogo_reporte)
+        self.btn_reporte.pack(pady=4)
 
         self.lbl_reles = ctk.CTkLabel(top, text="Relés: --- | Bombas: ---", font=(FUENTE_DIGITAL, 11),
                                       text_color=COLOR_TEXTO_SUAVE)
@@ -1981,8 +1990,6 @@ class DashboardApp(ctk.CTk):
         if self.serial and self.serial.is_open:
             self.solicitar_flujo()
 
-        self._ciclo_remoto()
-
     def get_db_conn(self):
         """Devuelve una conexión persistente y viva a la BD, reconectando
         automáticamente si el servidor la cerró (evita el error 2013 'Lost
@@ -2069,10 +2076,6 @@ class DashboardApp(ctk.CTk):
                 print(f"[BD] Migración automática: {mensaje}")
         except Exception as e:
             print(f"[BD] No se pudo verificar el esquema: {e}")
-        try:
-            ordenes_remotas.asegurar_tablas(conn)
-        except Exception as e:
-            print(f"[BD] No se pudieron crear las tablas del SCADA remoto: {e}")
 
     def _lanzar_guardado(self, temp, ph, od600):
         """Un solo guardado a la vez. Si el anterior sigue ocupado (BD lenta o caída), la lectura va
@@ -2242,12 +2245,14 @@ class DashboardApp(ctk.CTk):
 
         if self.etapa == "GROWING" and self._od_consec['induccion'] >= self.LECTURAS_CONSECUTIVAS_OD:
             self.etapa = "INDUCED"
+            self._hito("INDUCED")
             self._iniciar_dosis_iptg()
 
         if self.etapa == "INDUCED":
             self._gestionar_iptg_dosificacion()
             if self._od_consec['cosecha'] >= self.LECTURAS_CONSECUTIVAS_OD:
                 self.etapa = "HARVEST"
+                self._hito("HARVEST")
                 self._iniciar_cosecha()
 
         if self.etapa == "HARVEST":
@@ -2622,7 +2627,9 @@ class DashboardApp(ctk.CTk):
             self.bomba_cosecha = False
             self._flujo_fin(4)
             self.etapa = "DONE"
+            self._hito("DONE")
             print("[Cosecha] Cosecha completada, bomba apagada. Etapa → DONE")
+            self.generar_reporte_cultivo(auto=True)
             self._en_hilo_bd(self.registrar_evento_bd, "Cosecha completada - cultivo listo (etapa DONE)")
 
     def _enviar_estado_reles(self):
@@ -2673,10 +2680,11 @@ class DashboardApp(ctk.CTk):
         except Exception as e:
             print(f"ERROR al actualizar gráfica: {str(e)}")
 
-    def iniciar_cultivo(self, silencioso=False):
-        """silencioso=True (orden del SCADA web): sin ventana modal en la PC del laboratorio."""
+    def iniciar_cultivo(self):
         if self.etapa == "READY":
             self.etapa = "GROWING"
+            self._cultivo_nuevo()
+            self._en_hilo_bd(self.registrar_evento_bd, "Cultivo iniciado (etapa GROWING)")
             self.lbl_etapa.configure(text="ETAPA: GROWING")
             # Reset de los trackers de dosificación por si esta ventana ya
             # corrió un cultivo anterior en la misma sesión (sin esto, un
@@ -2707,8 +2715,250 @@ class DashboardApp(ctk.CTk):
             self._flujo_medicion.clear()
             self._flujo_verif = {n: self._verif_vacia() for n in BOMBAS_DOSIFICACION}
             self._od_estado.update({'bombeando': False, 'inicio': None, 'proximo': None})
-            if not silencioso:
-                mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
+            mostrar_info(self, "Cultivo", "Cultivo iniciado - agitación y aeración activadas (relés 5 y 6 ON)")
+
+    # ------------------------------------------------------------------ Reporte del cultivo (Excel + PDF)
+    def _cultivo_cargar(self):
+        """Lee cultivo_actual.json (si existe) para poder generar el reporte aunque la app se haya reiniciado."""
+        try:
+            with open(CULTIVO_ARCHIVO, encoding="utf-8") as f:
+                datos = json.load(f)
+            if isinstance(datos, dict) and datos.get("inicio") and isinstance(datos.get("hitos"), list):
+                return datos
+        except Exception:
+            pass
+        return None
+
+    def _cultivo_guardar(self):
+        try:
+            tmp = CULTIVO_ARCHIVO + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._cultivo, f, indent=1, ensure_ascii=False, default=str)
+            os.replace(tmp, CULTIVO_ARCHIVO)
+        except Exception as e:
+            print(f"[REPORTE] No se pudo guardar {CULTIVO_ARCHIVO}: {e}")
+
+    @staticmethod
+    def _ahora_iso():
+        return datetime.now(TZ_TIJUANA).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _parametros_actuales(self):
+        parametros = {ruta: self._get_param(ruta) for _, _, _, _, ruta, *_ in ESQUEMA_PARAMETROS}
+        parametros['flujo_cfg.bombas_con_sensor'] = list(self.flujo_cfg['bombas_con_sensor'])
+        return parametros
+
+    def _cultivo_nuevo(self):
+        """Empieza el registro de un cultivo nuevo (al pulsar Iniciar Cultivo)."""
+        parametros = self._parametros_actuales()
+        ahora = self._ahora_iso()
+        self._cultivo = {"inicio": ahora, "fin": None, "hitos": [[ahora, "GROWING"]], "version": VERSION_APP,
+                         "usuario": self.usuario_id, "parametros": parametros}
+        self._cultivo_guardar()
+
+    def _hito(self, etapa):
+        """Anota un cambio de etapa del cultivo en curso (no hace nada si todavía no se inició uno)."""
+        if not self._cultivo:
+            return
+        ahora = self._ahora_iso()
+        self._cultivo["hitos"].append([ahora, etapa])
+        if etapa == "DONE" and not self._cultivo.get("fin"):
+            self._cultivo["fin"] = ahora
+        self._cultivo_guardar()
+
+    def _dialogo_reporte(self):
+        """Ventana para elegir qué periodo abarca el reporte (el cultivo actual, últimas 24/48 h o un rango)."""
+        if getattr(self, "_win_reporte", None) is not None:
+            try:
+                if self._win_reporte.winfo_exists():
+                    self._win_reporte.lift()
+                    return
+            except Exception:
+                pass
+        win = ctk.CTkToplevel(self)
+        self._win_reporte = win
+        win.title("Generar reporte")
+        win.geometry("460x420")
+        win.resizable(False, False)
+        win.after(200, lambda: (win.lift(), win.focus_force()))
+        ctk.CTkLabel(win, text="¿Qué periodo quieres en el reporte?", font=ctk.CTkFont(size=15, weight="bold")
+                     ).pack(pady=(16, 8))
+        opcion = tk.StringVar(master=win, value="actual" if self._cultivo else "24h")
+        marco = ctk.CTkFrame(win, fg_color="transparent")
+        marco.pack(padx=24, fill="x")
+        rb_actual = ctk.CTkRadioButton(marco, text="Cultivo actual (desde el último 'Iniciar Cultivo')",
+                                       variable=opcion, value="actual")
+        rb_actual.pack(anchor="w", pady=4)
+        if not self._cultivo:
+            rb_actual.configure(state="disabled")
+        ctk.CTkRadioButton(marco, text="Últimas 24 horas", variable=opcion, value="24h").pack(anchor="w", pady=4)
+        ctk.CTkRadioButton(marco, text="Últimas 48 horas", variable=opcion, value="48h").pack(anchor="w", pady=4)
+        ctk.CTkRadioButton(marco, text="Periodo personalizado:", variable=opcion, value="rango").pack(anchor="w", pady=4)
+        ahora = datetime.now(TZ_TIJUANA).replace(tzinfo=None)
+        fila = ctk.CTkFrame(marco, fg_color="transparent")
+        fila.pack(anchor="w", padx=26)
+        ctk.CTkLabel(fila, text="Desde").grid(row=0, column=0, padx=4, pady=2, sticky="w")
+        e_desde = ctk.CTkEntry(fila, width=170)
+        e_desde.grid(row=0, column=1, pady=2)
+        e_desde.insert(0, (ahora - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M"))
+        ctk.CTkLabel(fila, text="Hasta").grid(row=1, column=0, padx=4, pady=2, sticky="w")
+        e_hasta = ctk.CTkEntry(fila, width=170)
+        e_hasta.grid(row=1, column=1, pady=2)
+        e_hasta.insert(0, ahora.strftime("%Y-%m-%d %H:%M"))
+        ctk.CTkLabel(win, text="Formato: AAAA-MM-DD HH:MM (hora de Tijuana)", text_color="#9aa7b5"
+                     ).pack(pady=(4, 0))
+        lbl_err = ctk.CTkLabel(win, text="", text_color="#ff6b6b", wraplength=400)
+        lbl_err.pack(pady=4)
+
+        def generar():
+            op = opcion.get()
+            ahora2 = datetime.now(TZ_TIJUANA).replace(tzinfo=None)
+            try:
+                if op == "actual":
+                    desde = hasta = None
+                elif op in ("24h", "48h"):
+                    desde, hasta = ahora2 - timedelta(hours=int(op[:2])), ahora2
+                else:
+                    desde = datetime.strptime(e_desde.get().strip(), "%Y-%m-%d %H:%M")
+                    hasta = datetime.strptime(e_hasta.get().strip(), "%Y-%m-%d %H:%M")
+                    if hasta <= desde:
+                        raise ValueError("'Hasta' debe ser posterior a 'Desde'.")
+            except ValueError as e:
+                lbl_err.configure(text=f"Revisa las fechas: {e}")
+                return
+            win.destroy()
+            self.generar_reporte_cultivo(auto=False, desde=desde, hasta=hasta)
+
+        botones = ctk.CTkFrame(win, fg_color="transparent")
+        botones.pack(pady=10)
+        ctk.CTkButton(botones, text="Generar", width=130, command=generar).pack(side="left", padx=8)
+        ctk.CTkButton(botones, text="Cancelar", width=110, fg_color="#455a64", hover_color="#37474f",
+                      command=win.destroy).pack(side="left", padx=8)
+
+    def generar_reporte_cultivo(self, auto=False, desde=None, hasta=None):
+        """Genera el reporte (Excel + PDF) del cultivo registrado. auto=True: al terminar la cosecha, sin ventanas
+        que bloqueen. Todo el trabajo pesado va en un hilo aparte con su propia conexión a la BD."""
+        if self._reporte_en_curso:
+            if not auto:
+                mostrar_aviso_sin_bloqueo(self, "Reporte", "Ya se está generando un reporte; espera el aviso de término.")
+            return
+        if desde is None and not self._cultivo:
+            if not auto:
+                mostrar_info(self, "Reporte", "Todavía no hay un cultivo registrado.\n\n"
+                             "Elige 'Últimas 24 horas' o un periodo personalizado para sacar el reporte "
+                             "de datos que ya estén guardados.")
+            return
+        self._reporte_en_curso = True
+        instantanea = json.loads(json.dumps(self._cultivo or {}, default=str))
+        if desde is not None:
+            # Reporte de un periodo: las etapas se reconstruyen con los eventos guardados en la BD
+            fmt = "%Y-%m-%d %H:%M:%S"
+            instantanea["rango"] = True
+            instantanea["inicio"] = desde.strftime(fmt)
+            instantanea["fin"] = (hasta or datetime.now(TZ_TIJUANA).replace(tzinfo=None)).strftime(fmt)
+            instantanea["hitos"] = [h for h in instantanea.get("hitos", [])
+                                    if instantanea["inicio"] <= h[0] <= instantanea["fin"]]
+            if not instantanea.get("parametros"):
+                instantanea["parametros"] = self._parametros_actuales()
+        threading.Thread(target=self._reporte_hilo, args=(instantanea, auto), daemon=True).start()
+        if not auto:
+            mostrar_aviso_sin_bloqueo(self, "Reporte", "Generando el reporte (Excel y PDF)...\n"
+                                      "Con 24 h de datos puede tardar hasta un minuto. Te aviso al terminar.")
+
+    def _reporte_hilo(self, c, auto):
+        resultado, error = None, None
+        try:
+            if auto:
+                time.sleep(20)   # deja que las últimas lecturas lleguen a la BD
+            inicio = datetime.strptime(c["inicio"], "%Y-%m-%d %H:%M:%S")
+            fin = (datetime.strptime(c["fin"], "%Y-%m-%d %H:%M:%S") if c.get("fin")
+                   else datetime.now(TZ_TIJUANA).replace(tzinfo=None))
+            lecturas, eventos, calibraciones, bd_ok = [], [], [], False
+            conn = conectar_db()          # conexión propia: no se mete en la cola de la BD de la app
+            if conn:
+                try:
+                    cur = conn.cursor(pymysql.cursors.DictCursor)
+                    cur.execute(
+                        "SELECT fecha_hora, temperatura, ph, od600, rele1, rele2, rele3, rele4, rele5, rele6, "
+                        "rele7, flujo_litros_acum FROM datos_bioreactor WHERE fecha_hora BETWEEN %s AND %s "
+                        "ORDER BY fecha_hora", (inicio, fin))
+                    while True:
+                        lote = cur.fetchmany(5000)
+                        if not lote:
+                            break
+                        lecturas.extend(lote)
+                    cur.execute("SELECT hora, descripcion FROM eventos WHERE hora BETWEEN %s AND %s ORDER BY hora",
+                                (inicio, fin))
+                    eventos = [(r["hora"], r["descripcion"]) for r in cur.fetchall()]
+                    try:
+                        cur.execute("SELECT sensor, slope, intercept, fecha_calibracion, notas FROM "
+                                    "calibracion_sensores WHERE fecha_calibracion <= %s "
+                                    "ORDER BY fecha_calibracion DESC LIMIT 30", (fin,))
+                        calibraciones = cur.fetchall()
+                    except Exception as e:
+                        print(f"[REPORTE] Sin calibraciones: {e}")
+                    bd_ok = True
+                except Exception as e:
+                    print(f"[REPORTE] Error leyendo la BD: {e}")
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            # Lecturas que todavía están en el respaldo local (la BD estuvo caída): se unen a las de la BD
+            try:
+                with self.respaldo._lock:
+                    pendientes = self.respaldo._leer()
+                ini_s, fin_s = inicio.strftime("%Y-%m-%d %H:%M:%S"), fin.strftime("%Y-%m-%d %H:%M:%S")
+                lecturas.extend(f for f in pendientes if ini_s <= str(f.get("fecha_hora", "")) <= fin_s)
+            except Exception as e:
+                print(f"[REPORTE] No se pudo leer el respaldo local: {e}")
+            if not lecturas:
+                raise RuntimeError("No hay lecturas guardadas en ese periodo (¿se conectó el Arduino y llegó a la BD?).")
+            hitos = [(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"), e) for t, e in c.get("hitos", [])]
+            if c.get("rango"):
+                claves = (("Cultivo iniciado", "GROWING"), ("Inducción iniciada", "INDUCED"),
+                          ("Cosecha iniciada", "HARVEST"), ("Cosecha completada", "DONE"))
+                for t, d in eventos:
+                    for texto, etapa in claves:
+                        if str(d).startswith(texto) and not any(
+                                e == etapa and abs((h - t).total_seconds()) < 120 for h, e in hitos):
+                            hitos.append((t, etapa))
+                hitos.sort(key=lambda x: x[0])
+                if not any(e == "GROWING" for _, e in hitos):
+                    # sin evento de inicio (cultivo anterior a esta versión): se toma desde la primera lectura
+                    primera = min((_f["fecha_hora"] if isinstance(_f["fecha_hora"], datetime)
+                                   else datetime.strptime(str(_f["fecha_hora"]), "%Y-%m-%d %H:%M:%S"))
+                                  for _f in lecturas)
+                    hitos.insert(0, (primera, "GROWING"))
+            meta = {"inicio": inicio, "fin": fin, "version": c.get("version", VERSION_APP) if not c.get("rango") else VERSION_APP,
+                    "usuario": c.get("usuario"),
+                    "fuente": "Base de datos" if bd_ok else "Respaldo local (la BD no respondió)",
+                    "fuente_incompleta": not bd_ok}
+            resultado = reporte_cultivo.generar_reporte(CARPETA_REPORTES, meta, lecturas, eventos, calibraciones,
+                                                        c.get("parametros", {}), hitos)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            error = str(e)
+        self._cola_gui.put((self._reporte_terminado, (resultado, error, auto)))
+
+    def _reporte_terminado(self, datos):
+        resultado, error, auto = datos
+        self._reporte_en_curso = False
+        if error:
+            print(f"[REPORTE] Falló: {error}")
+            mostrar_aviso_sin_bloqueo(self, "Reporte", f"No se pudo generar el reporte:\n{error}")
+            return
+        print(f"[REPORTE] Generado: {resultado['xlsx']} y {resultado['pdf']}")
+        self._en_hilo_bd(self.registrar_evento_bd, "Reporte generado: " + os.path.basename(resultado["pdf"]))
+        mostrar_aviso_sin_bloqueo(self, "Reporte listo", "Reporte del cultivo generado en la carpeta:\n"
+                                  f"{CARPETA_REPORTES}\n\n{os.path.basename(resultado['xlsx'])}\n"
+                                  f"{os.path.basename(resultado['pdf'])}")
+        if not auto and sys.platform == "win32":
+            try:
+                os.startfile(CARPETA_REPORTES)
+            except Exception:
+                pass
 
     def paro_emergencia(self, silencioso=False):
         """Apaga TODO. 'silencioso=True' (órdenes que llegan de la BD/SCADA web) no abre ventana
@@ -2726,6 +2976,7 @@ class DashboardApp(ctk.CTk):
             self.etapa_antes_emergencia = self.etapa
         self.emergencia = True
         self.etapa = "EMERGENCIA"
+        self._hito("EMERGENCIA")
         self.lbl_emergencia.set_estado(True)
 
         # Reflejar el apagado también en el estado interno, para que
@@ -2779,6 +3030,7 @@ class DashboardApp(ctk.CTk):
         # que la etapa esté en {GROWING, INDUCED, HARVEST} -- y además se
         # perdía el progreso del cultivo (inducción/cosecha ya alcanzadas).
         self.etapa = self.etapa_antes_emergencia or "READY"
+        self._hito(self.etapa)
         self.etapa_antes_emergencia = None
         self.pausado = False
         self.lbl_emergencia.set_estado(False)
@@ -2894,13 +3146,6 @@ class DashboardApp(ctk.CTk):
 
         self._en_hilo_bd(self._consultar_estado_control, callback=self._procesar_estado_control,
                          clave="control")
-        self._en_hilo_bd(self._consultar_ordenes, callback=self._procesar_ordenes, clave="ordenes")
-        try:
-            ordenes_remotas.cerrar_prueba(self, BOMBAS_DOSIFICACION)
-            if ordenes_remotas.hay_actividad(self):    # lectura de voltaje o prueba de bomba: la web ve el avance
-                self._publicar_estado_ahora()
-        except Exception as e:
-            print(f"[REMOTO] Error en el seguimiento de calibración: {e}")
 
         if self.is_running:
             self._after_ids['emergencia'] = self.after(3000, self.chequear_emergencia_periodico)
@@ -2972,140 +3217,6 @@ class DashboardApp(ctk.CTk):
         except Exception as e:
             print(f"Error al resetear comando_reanudar: {e}")
             self.db_conn = None
-
-    # ---------------- Órdenes remotas y estado para el SCADA web ----------------
-
-    def _calibracion_abierta(self):
-        v = self.ventana_calibracion
-        try:
-            return v is not None and v.winfo_exists()
-        except Exception:
-            return False
-
-    def _ciclo_remoto(self):
-        """Cada 5 s (hilo de la GUI): pide al Arduino el voltaje crudo y el blanco de OD para poder
-        verlos desde la web, y publica el estado. Nunca debe interrumpir el ciclo de control."""
-        try:
-            ahora = time.time()
-            if self.serial and self.serial.is_open and not self._calibracion_abierta():
-                if ahora - self._ts_raw_poll >= 15:
-                    self._ts_raw_poll = ahora
-                    self.solicitar_raw()
-                if ahora - self._ts_calget_poll >= 60:
-                    self._ts_calget_poll = ahora
-                    self.solicitar_calibracion_actual()
-            self._publicar_estado_ahora()
-        except Exception as e:
-            print(f"[REMOTO] Error al preparar el estado para el SCADA: {e}")
-
-    def _publicar_estado_ahora(self):
-        """Arma la foto del estado (hilo de la GUI) y la manda a la BD en un hilo aparte."""
-        ahora = time.time()
-        estado = ordenes_remotas.construir_estado(
-            self, ESQUEMA_PARAMETROS, datetime.now(TZ_TIJUANA), VERSION_APP, bombas=BOMBAS_DOSIFICACION)
-        parametros_json = None
-        lista = ordenes_remotas.lista_parametros(self, ESQUEMA_PARAMETROS)
-        firma = ordenes_remotas.firma_parametros(lista)
-        if firma != self._params_firma or ahora - self._params_ts >= 60:
-            parametros_json = firma
-            self._params_firma = firma
-            self._params_ts = ahora
-        self._en_hilo_bd(self._publicar_estado_bd, estado, parametros_json, clave="estado")
-
-    @_con_candado_bd
-    def _publicar_estado_bd(self, estado, parametros_json):
-        """Hilo de BD: escribe la fila única de estado_proceso."""
-        conn = self.get_db_conn()
-        if not conn:
-            return
-        try:
-            ordenes_remotas.publicar_estado(conn, estado, parametros_json)
-        except pymysql.MySQLError as e:
-            if e.args and e.args[0] in (1146, 1054):      # falta la tabla o la columna nueva: se crea y se reintenta solo
-                try:
-                    ordenes_remotas.asegurar_tablas(conn)
-                except Exception as e2:
-                    print(f"[REMOTO] No se pudieron crear las tablas: {e2}")
-            else:
-                print(f"[REMOTO] No se pudo publicar el estado: {e}")
-                self.db_conn = None
-            self._params_firma = None                  # fuerza reenviar la lista completa
-        except Exception as e:
-            print(f"[REMOTO] No se pudo publicar el estado: {e}")
-            self.db_conn = None
-            self._params_firma = None
-
-    @_con_candado_bd
-    def _consultar_ordenes(self):
-        """Hilo de BD: órdenes pendientes que dejó el SCADA web."""
-        conn = self.get_db_conn()
-        if not conn:
-            return None
-        try:
-            return ordenes_remotas.leer_pendientes(conn)
-        except pymysql.MySQLError as e:
-            if not (e.args and e.args[0] == 1146):     # tabla aún no creada: no es un error
-                print(f"[REMOTO] No se pudieron leer órdenes: {e}")
-                self.db_conn = None
-            return None
-        except Exception as e:
-            print(f"[REMOTO] No se pudieron leer órdenes: {e}")
-            self.db_conn = None
-            return None
-
-    def _procesar_ordenes(self, ordenes):
-        """Hilo principal (callback de _en_hilo_bd): aplica las órdenes, una por una, y las marca."""
-        if not ordenes or not self.winfo_exists():
-            return
-        ahora = datetime.now(TZ_TIJUANA)
-        resultados = []
-        for o in ordenes:
-            if o['id'] in self._ordenes_vistas:
-                continue
-            self._ordenes_vistas.add(o['id'])
-            try:
-                estado, respuesta, evento = ordenes_remotas.procesar_orden(self, o, ESQUEMA_PARAMETROS, ahora, bombas=BOMBAS_DOSIFICACION)
-            except Exception as e:
-                estado, respuesta, evento = "rechazada", f"Error interno: {e}", None
-            print(f"[REMOTO] Orden {o['id']} ({o.get('tipo')} {o.get('clave')}={o.get('valor')}) → {estado}: {respuesta}")
-            resultados.append((o['id'], estado, respuesta))
-            if evento:
-                self._en_hilo_bd(self.registrar_evento_bd, evento[:250])
-            elif estado in ("rechazada", "caducada"):
-                self._en_hilo_bd(self.registrar_evento_bd,
-                                 f"Orden remota {estado} ({o.get('clave')}): {respuesta}"[:250])
-        self._en_hilo_bd(self._marcar_ordenes_bd, resultados, ahora)
-        self._params_firma = None      # fuerza reenviar la lista de parámetros con los valores nuevos
-        try:
-            self._publicar_estado_ahora()   # la web ve el resultado enseguida, sin esperar al ciclo de 5 s
-        except Exception as e:
-            print(f"[REMOTO] No se pudo publicar el estado tras la orden: {e}")
-
-    @_con_candado_bd
-    def _marcar_ordenes_bd(self, resultados, ahora):
-        conn = self.get_db_conn()
-        if not conn:
-            return
-        try:
-            ordenes_remotas.marcar(conn, resultados, ahora)
-        except Exception as e:
-            print(f"[REMOTO] No se pudieron marcar las órdenes: {e}")
-            self.db_conn = None
-
-    def desbloquear_naoh(self):
-        """Rehabilita la dosificación de NaOH tras rellenar el depósito. Sin esto, una vez bloqueada
-        ('el pH no responde') solo se levantaba cuando el pH subía solo a mínimo + histéresis. Las
-        protecciones de sensor de pH en falla y de pH alto siguen activas por separado."""
-        est = self._ph_estado
-        estaba = bool(est['bloqueado'])
-        est['bloqueado'] = False
-        est['dosis_consecutivas'] = 0
-        est['volumen_actual_ml'] = self.ph_dosificacion['volumen_base_ml']
-        est['ultimo_fin_bombeo'] = None
-        texto = ("Dosificación de NaOH rehabilitada" if estaba else
-                 "La dosificación de NaOH no estaba bloqueada; se reinició el volumen de pulso al valor base")
-        print(f"[pH] {texto}")
-        return texto
 
     # ---------------- Calibración de sensores ----------------
 
@@ -4485,7 +4596,31 @@ class ParametrosWindow(ctk.CTkToplevel):
         self.after(1000, self._refrescar_diagnostico)
 
 
+def _ya_hay_otra_instancia():
+    """True si ya hay otra copia de la app abierta (Windows). Dos copias se pelearían por el puerto COM y
+    mandarían órdenes contradictorias a los relés; típico cuando el acceso directo de inicio y el .bat abren cada uno una."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        global _MUTEX_UNICA_INSTANCIA
+        _MUTEX_UNICA_INSTANCIA = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\BioreactorFCITEC_instancia_unica")
+        return ctypes.windll.kernel32.GetLastError() == 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
+    if _ya_hay_otra_instancia():
+        print("[INICIO] Ya hay otra copia del Bioreactor abierta: esta se cierra (código 3).")
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None, "El Bioreactor ya está abierto en este equipo.\n\nBusca su ventana en la barra de tareas. "
+                "No abras una segunda copia: se pelearían por el Arduino.", "Bioreactor FCITEC", 0x40)
+        except Exception:
+            pass
+        sys.exit(3)
     asegurar_tabla_calibracion()
     app = LoginApp()
     app.mainloop()

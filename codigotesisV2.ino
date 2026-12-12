@@ -34,7 +34,7 @@ OneWire oneWire(PIN_TEMP_BUS);
 DallasTemperature sensors(&oneWire);
 
 // Dirección ROM específica de TU sensor DS18B20
-DeviceAddress sensorDireccion = { 0x28, 0xE7, 0x20, 0x75, 0xD0, 0x01, 0x3C, 0xA3 };
+DeviceAddress sensorDireccion = { 0x28, 0x4F, 0x2E, 0x75, 0xD0, 0x01, 0x3C, 0xFC };
 
 // ================= CALIBRACIÓN (RAM, respaldada en EEPROM) =================
 // pH_real   = ph_slope * V_ph + ph_intercept
